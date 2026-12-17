@@ -294,6 +294,7 @@ export class UnblenderViewport {
   private applyWorldBg(worldBg?: [number, number, number, number] | null): void {
     if (this.loadedHdriId) return;
     if (worldBg && worldBg.length >= 4 && worldBg[3] > 0) {
+      this.grid.visible = false;
       const s = worldBg[3];
       const r = worldBg[0] * s, g = worldBg[1] * s, b = worldBg[2] * s;
       const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -301,6 +302,7 @@ export class UnblenderViewport {
       this.defaultHemi.color.setRGB(worldBg[0], worldBg[1], worldBg[2], THREE.LinearSRGBColorSpace).lerp(new THREE.Color(0xffffff), 0.2);
       this.defaultHemi.intensity = Math.max(0.14, Math.min(1.1, lum * 0.9 + 0.12));
     } else {
+      this.grid.visible = true;
       this.scene.background = new THREE.Color(0x23262d);
       this.defaultHemi.color.setHex(0xcbe0ff);
     }
@@ -369,6 +371,7 @@ export class UnblenderViewport {
         po: number;
         io?: number;
         uo?: number;
+        no?: number;
         co?: number;
         ms: number[];
         mw: number[];
@@ -513,7 +516,12 @@ export class UnblenderViewport {
         geo.clearGroups();
         for (const [start, count, matSlot] of dm.g) geo.addGroup(start, count, matSlot);
       }
-      geo.computeVertexNormals();
+      if (dm.no !== undefined) {
+        const nrm = new Float32Array(ab, dataBase + dm.no, dm.nv * 3);
+        geo.setAttribute("normal", new THREE.BufferAttribute(nrm, 3));
+      } else {
+        geo.computeVertexNormals();
+      }
       if (needsFallbackUv) {
         const pAttr = geo.getAttribute("position") as THREE.BufferAttribute;
         const nAttr = geo.getAttribute("normal") as THREE.BufferAttribute;

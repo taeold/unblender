@@ -807,6 +807,11 @@ def export_ubm(out_path="/work/out/scene.ubm", cached_textures=None):
                     "ms": slot_mats,
                     "mw": [round(float(x), 6) for row in eo.matrix_world for x in row],
                 }
+                if not flat:
+                    nrm = np.empty(nv * 3, dtype=np.float32)
+                    me.vertices.foreach_get("normal", nrm)
+                    nrm_exp = np.ascontiguousarray(nrm.reshape(nv, 3)[verts], dtype=np.float32)
+                    entry["no"] = push_bytes(nrm_exp.tobytes())
                 if uv_layer is not None:
                     uv_all = np.empty(len(uv_layer.data) * 2, dtype=np.float32)
                     uv_layer.data.foreach_get("uv", uv_all)
