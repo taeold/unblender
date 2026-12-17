@@ -63,12 +63,18 @@ export class UnblenderViewport {
   private currentFrame = 1;
   private activeCut: string | null = null;
   private lastNow = performance.now();
+  private rafId: number | null = null;
+  private needsRender = false;
+  private interacting = false;
+  private dampingActive = false;
+  private ignoreControlsChange = false;
 
   constructor(canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.AgXToneMapping;
     this.renderer.toneMappingExposure = 1.05;
@@ -131,25 +137,98 @@ export class UnblenderViewport {
       this.camera.aspect = window.innerWidth / window.innerHeight;
       this.camera.updateProjectionMatrix();
       this.renderer.setSize(window.innerWidth, window.innerHeight);
+      this.markDirty(false);
     });
 
-    const tick = (now: number) => {
-      requestAnimationFrame(tick);
-      const dt = Math.min(0.05, (now - this.lastNow) / 1000);
-      this.lastNow = now;
-      if (this.playing) {
-        const fps = this.meta.fps || 24;
-        const [s, e] = this.meta.frame_range || [1, 96];
-        this.currentFrame += dt * fps;
-        if (this.currentFrame > e) this.currentFrame = s;
-        this.applyFrame(Math.floor(this.currentFrame), true);
-      } else {
-        this.controls.update();
+    this.controls.addEventListener("start", () => {
+      this.interacting = true;
+      this.dampingActive = true;
+      this.scheduleLoop();
+    });
+    this.controls.addEventListener("end", () => {
+      this.interacting = false;
+      this.dampingActive = true;
+      this.scheduleLoop();
+    });
+    this.controls.addEventListener("change", () => {
+      if (this.ignoreControlsChange) return;
+      this.dampingActive = true;
+      this.needsRender = true;
+      this.scheduleLoop();
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && (this.playing || this.needsRender || this.interacting || this.dampingActive)) {
+        this.lastNow = performance.now();
+        this.scheduleLoop();
       }
-      if (!document.hidden) this.renderer.render(this.scene, this.camera);
-    };
-    requestAnimationFrame(tick);
+    });
+
+    this.renderNow(true);
   }
+
+  private scheduleLoop(resetClock = true): void {
+    if (this.rafId !== null || document.hidden) return;
+    if (resetClock) this.lastNow = performance.now();
+    this.rafId = requestAnimationFrame(this.tick);
+  }
+
+  private markDirty(shadows = false): void {
+    if (shadows) this.renderer.shadowMap.needsUpdate = true;
+    this.needsRender = true;
+    this.scheduleLoop();
+  }
+
+  private renderNow(shadows = false): void {
+    if (shadows) this.renderer.shadowMap.needsUpdate = true;
+    this.needsRender = false;
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  private syncControls(): boolean {
+    this.ignoreControlsChange = true;
+    try {
+      return this.controls.update();
+    } finally {
+      this.ignoreControlsChange = false;
+    }
+  }
+
+  private tick = (now: number): void => {
+    this.rafId = null;
+    const dt = Math.min(0.05, (now - this.lastNow) / 1000);
+    this.lastNow = now;
+    let keepRunning = false;
+
+    if (this.playing) {
+      const fps = this.meta.fps || 24;
+      const [s, e] = this.meta.frame_range || [1, 96];
+      this.currentFrame += dt * fps;
+      if (this.currentFrame > e) this.currentFrame = s;
+      this.applyFrame(Math.floor(this.currentFrame), true);
+      if (this.mixer) this.renderer.shadowMap.needsUpdate = true;
+      this.needsRender = true;
+      keepRunning = true;
+    } else if (this.interacting || this.dampingActive) {
+      const moved = this.syncControls();
+      if (moved) {
+        this.needsRender = true;
+        keepRunning = true;
+      } else if (this.interacting) {
+        keepRunning = true;
+      } else {
+        this.dampingActive = false;
+      }
+    }
+
+    if (this.needsRender && !document.hidden) {
+      this.needsRender = false;
+      this.renderer.render(this.scene, this.camera);
+    }
+    if (keepRunning && !document.hidden) {
+      this.scheduleLoop(false);
+    }
+  };
 
   private bl2three(p: [number, number, number]): THREE.Vector3 {
     return new THREE.Vector3(p[0], p[2], -p[1]);
@@ -576,6 +655,7 @@ export class UnblenderViewport {
     root.updateMatrixWorld(true);
     this.applyLights(meta.lights);
     this.applyWorldBg(meta.world_bg);
+    this.renderer.shadowMap.needsUpdate = true;
 
     if (meta.cuts && meta.cuts.length > 0) {
       this.setView({ cut: meta.cuts[0].name, frame: meta.cuts[0].start_frame });
@@ -623,6 +703,7 @@ export class UnblenderViewport {
 
     this.applyLights(meta.lights);
     this.applyWorldBg(meta.world_bg);
+    this.renderer.shadowMap.needsUpdate = true;
     if (meta.cuts && meta.cuts.length > 0) {
       this.setView({ cut: meta.cuts[0].name, frame: meta.cuts[0].start_frame });
     } else {
@@ -635,6 +716,7 @@ export class UnblenderViewport {
     await this.applyHdri(meta.hdri ?? null);
     this.applyLights(meta.lights);
     this.applyWorldBg(meta.world_bg);
+    this.renderer.shadowMap.needsUpdate = true;
     const cuts = meta.cuts || [];
     if (cuts.length > 0) {
       const keep = this.activeCut ? cuts.find((c) => c.name === this.activeCut) : null;
@@ -642,7 +724,7 @@ export class UnblenderViewport {
       this.setView({ cut: target.name, frame: target.start_frame });
     } else {
       this.activeCut = null;
-      this.renderer.render(this.scene, this.camera);
+      this.renderNow();
     }
   }
 
@@ -666,12 +748,13 @@ export class UnblenderViewport {
     this.camera.updateProjectionMatrix();
     this.camera.position.set(3.2, 2.3, 3.6);
     this.controls.target.set(0, 0.75, 0);
-    this.controls.update();
-    this.renderer.render(this.scene, this.camera);
+    this.syncControls();
+    this.renderNow(true);
   }
 
   setPlaying(p: boolean): void {
     this.playing = p;
+    if (p) this.scheduleLoop();
   }
 
   isPlaying(): boolean {
@@ -694,7 +777,7 @@ export class UnblenderViewport {
     this.camera.updateProjectionMatrix();
     this.camera.position.copy(this.bl2three(c.location));
     this.controls.target.copy(this.bl2three(c.target));
-    this.controls.update();
+    this.syncControls();
   }
 
   getActiveCut(): string | null {
@@ -747,7 +830,7 @@ export class UnblenderViewport {
       this.camera.updateProjectionMatrix();
       this.camera.position.copy(this.bl2three(opts.cam_pos));
       this.controls.target.copy(this.bl2three(opts.cam_target));
-      this.controls.update();
+      this.syncControls();
     } else if (opts.cut && !opts.focus) {
       const c = cuts.find((x) => x.name === opts.cut) || cuts[Number(opts.cut) - 1];
       if (c) {
@@ -774,9 +857,9 @@ export class UnblenderViewport {
       else if (v === "top") this.camera.position.set(center.x, center.y + dist * 1.25, center.z + 0.01);
       else this.camera.position.set(center.x + dist * 0.65, center.y + dist * 0.36, center.z + dist * 0.72);
       this.controls.target.copy(center);
-      this.controls.update();
+      this.syncControls();
     }
-    this.renderer.render(this.scene, this.camera);
+    this.renderNow(Boolean(this.mixer && opts.frame !== undefined));
     return { focusFound };
   }
 
@@ -835,15 +918,15 @@ export class UnblenderViewport {
       this.camera.position.copy(prevPos);
       this.controls.target.copy(prevTarget);
       this.activeCut = prevCut;
-      this.controls.update();
-      this.renderer.render(this.scene, this.camera);
+      this.syncControls();
+      this.renderNow();
     }
 
     return { dataUrl: out.toDataURL("image/jpeg", opts?.quality ?? 0.82), focusFound };
   }
 
   snapshotDataUrl(opts?: { maxWidth?: number; quality?: number }): string {
-    this.renderer.render(this.scene, this.camera);
+    if (this.needsRender || this.renderer.shadowMap.needsUpdate) this.renderNow();
     const src = this.renderer.domElement;
     const maxW = opts?.maxWidth;
     const quality = opts?.quality;
