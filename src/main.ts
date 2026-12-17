@@ -75,8 +75,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const pageUrl = `${window.location.origin}${window.location.pathname}`;
 const hasOriginTrial = Boolean(document.querySelector('meta[http-equiv="origin-trial"]'));
 const mcpFlags = hasOriginTrial
-  ? "--categoryExperimentalWebmcp"
-  : "--categoryExperimentalWebmcp --chromeArg=--enable-features=WebMCP";
+  ? "--categoryExperimentalWebmcp --headless=false"
+  : "--categoryExperimentalWebmcp --headless=false --chromeArg=--enable-features=WebMCP";
 const promptString = `Open ${pageUrl} with Chrome DevTools MCP (${mcpFlags}, e.g. npx -y -p chrome-devtools-mcp chrome-devtools start) and use its WebMCP tools to build a cozy desk with a lamp and coffee mug.`;
 agentPromptText.textContent = promptString;
 

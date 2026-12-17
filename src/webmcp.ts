@@ -1,6 +1,29 @@
 import { fetchAssetFiles, searchAssets } from "./assets";
 import type { SceneMeta, UnblenderViewport } from "./viewport";
 
+const MAX_READ_IMAGE_BYTES = 16 * 1024 * 1024;
+const INLINE_REENCODE_BYTES = 512 * 1024;
+
+function detectImageMime(bytes: Uint8Array, path: string): string | null {
+  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+      bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return "image/webp";
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  return null;
+}
+
+function bytesToDataUrl(bytes: Uint8Array, mimeType: string): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return `data:${mimeType};base64,${btoa(bin)}`;
+}
+
 export interface UnblenderBridge {
   waitReady: () => Promise<void>;
   rpc: (payload: Record<string, unknown>) => Promise<any>;
@@ -101,12 +124,12 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
     {
       name: "run_bpy",
       description:
-        "Execute Python bpy code in the warm Blender 4.3 daemon (preloaded: bpy, bmesh, np, ub). Two-step assets: call import_asset(id) first, then ub.import_asset(...) or ub.set_hdri(...). Helpers (meters): ub.reset(), ub.import_asset(asset_id, name=None, location=(0,0,0), rotation_deg=(0,0,0), target_height=None, scale=1.0), ub.add_cut(name, location, target, lens_mm=35, start_frame=1, end_frame=48), ub.set_hdri(asset_id, exposure=1.0, bg_blur=0.04), ub.make_material(name, color=(0.8,0.8,0.8), rough=0.45, metal=0.0, emit_col=None, emit_str=0.0), ub.add_box(name, size, location, rotation_deg=(0,0,0), bevel=0.005, material=None). Streams a binary mesh preview to the viewport automatically.",
+        "Execute Python in full Blender 4.3 bpy inside WASM (1 CPU, 2 GiB RAM + 1 GiB zram): supports Geometry Nodes, bmesh, modifiers, bevels, Principled BSDF PBR, rigging, keyframes, and glTF/OBJ import. Preloaded: bpy, bmesh, np, ub. Viewport preview (snapshot_view) is instant WebGL2 reading Principled BSDF scalar/texture inputs and HDRI (not arbitrary shader node graphs or bpy.data.lights). No EEVEE/GPU inside the guest; Cycles CPU (bpy.ops.render.render(write_still=True)) works for low-res/low-sample final stills - save to /work/out/*.png with export: false and retrieve via read_image (stdout is capped at 4,000 chars). Two-step assets: call import_asset(id) first, then ub.import_asset(...) or ub.set_hdri(...). Helpers (meters): ub.reset(), ub.import_asset(asset_id, name=None, location=(0,0,0), rotation_deg=(0,0,0), target_height=None, scale=1.0), ub.add_cut(name, location, target, lens_mm=35, start_frame=1, end_frame=48), ub.set_hdri(asset_id, exposure=1.0, bg_blur=0.04), ub.make_material(name, color=(0.8,0.8,0.8), rough=0.45, metal=0.0, emit_col=None, emit_str=0.0), ub.add_box(name, size, location, rotation_deg=(0,0,0), bevel=0.005, material=None).",
       inputSchema: {
         type: "object",
         properties: {
           code: { type: "string", description: "Python bpy script to execute" },
-          export: { type: "boolean", description: "Refresh mesh preview (default true; set false for camera/cut/HDRI-only tweaks)" },
+          export: { type: "boolean", description: "Refresh viewport mesh preview (default true; set false for camera/cut/HDRI tweaks or Cycles renders)" },
         },
         required: ["code"],
       },
@@ -151,6 +174,56 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
       },
     },
     {
+      name: "read_image",
+      description:
+        "Read a PNG, JPEG, or WebP file written inside Blender (e.g. a Cycles render at /work/out/render.png) and return it as an image without chunking base64 through stdout. Files larger than max_width or 512 KB are re-encoded as JPEG.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Absolute guest path under /work/ or /tmp/ (e.g. '/work/out/render.png')" },
+          max_width: { type: "number", description: "Optional max width in pixels (default 1280)" },
+        },
+        required: ["path"],
+      },
+      execute: async (args: { path: string; max_width?: number }) => {
+        const p = String(args.path || "").trim();
+        if ((!p.startsWith("/work/") && !p.startsWith("/tmp/")) || p.includes("..") || p.includes("\0")) {
+          throw new Error("Path must be under /work/ or /tmp/ without '..'.");
+        }
+        await bridge.waitReady();
+        const bytes = await bridge.readGuestFile(p);
+        if (bytes.byteLength === 0) throw new Error(`File is empty or missing: ${p}`);
+        if (bytes.byteLength > MAX_READ_IMAGE_BYTES) {
+          throw new Error(`Image exceeds ${MAX_READ_IMAGE_BYTES / (1024 * 1024)} MiB limit (${bytes.byteLength} bytes).`);
+        }
+        const mime = detectImageMime(bytes, p);
+        if (!mime) throw new Error(`Unsupported image format (expected PNG, JPEG, or WebP): ${p}`);
+        const maxW = args.max_width && args.max_width > 0 ? Math.round(args.max_width) : 1280;
+        const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mime });
+        if (typeof createImageBitmap === "function") {
+          const bmp = await createImageBitmap(blob);
+          try {
+            const { width, height } = bmp;
+            if (width > maxW || bytes.byteLength > INLINE_REENCODE_BYTES) {
+              const scale = width > maxW ? maxW / width : 1;
+              const tmp = document.createElement("canvas");
+              tmp.width = Math.max(1, Math.round(width * scale));
+              tmp.height = Math.max(1, Math.round(height * scale));
+              const ctx = tmp.getContext("2d");
+              if (ctx) {
+                ctx.drawImage(bmp, 0, 0, tmp.width, tmp.height);
+                return { ok: true, path: p, mimeType: "image/jpeg", width: tmp.width, height: tmp.height, dataUrl: tmp.toDataURL("image/jpeg", 0.88) };
+              }
+            }
+            return { ok: true, path: p, mimeType: mime, width, height, dataUrl: bytesToDataUrl(bytes, mime) };
+          } finally {
+            bmp.close();
+          }
+        }
+        return { ok: true, path: p, mimeType: mime, dataUrl: bytesToDataUrl(bytes, mime) };
+      },
+    },
+    {
       name: "undo",
       description: "Undo the previous run_bpy call and reload the previous scene.",
       inputSchema: { type: "object", properties: {} },
@@ -175,8 +248,8 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
           execute: async (input: any) => {
             bridge.onAgentActivity();
             const out: any = await t.execute(input || {});
-            if (t.name === "snapshot_view" && typeof out?.dataUrl === "string") {
-              const base64 = out.dataUrl.replace(/^data:image\/[a-z]+;base64,/, "");
+            if ((t.name === "snapshot_view" || t.name === "read_image") && typeof out?.dataUrl === "string") {
+              const base64 = out.dataUrl.replace(/^data:image\/[a-z0-9.+-]+;base64,/, "");
               return { content: [{ type: "image", data: base64, mimeType: out.mimeType || "image/jpeg" }] };
             }
             return { content: [{ type: "text", text: JSON.stringify(out) }] };
