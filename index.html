@@ -3,7 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Blender in browser</title>
+    <title>unblender</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23181a20'/%3E%3Ccircle cx='16' cy='16' r='7' fill='none' stroke='%23e87d0d' stroke-width='3.5'/%3E%3Ccircle cx='16' cy='16' r='2.5' fill='%2360a5fa'/%3E%3C/svg%3E"
+    />
   </head>
   <body>
     <canvas id="viewport"></canvas>
@@ -18,16 +22,34 @@
         <button id="btn-play" class="btn" hidden>Play</button>
       </div>
       <div class="pill">
+        <button id="btn-sample" class="btn" disabled>Sample</button>
         <button id="btn-open" class="btn" disabled>Open…</button>
-        <button id="btn-dl-glb" class="btn" disabled>Download .glb</button>
-        <button id="btn-dl-blend" class="btn" disabled>Download .blend</button>
-        <button id="btn-reset" class="btn" disabled>Reset</button>
+        <button id="btn-dl-glb" class="btn" hidden>Download .glb</button>
+        <button id="btn-dl-blend" class="btn" hidden>Download .blend</button>
+        <button id="btn-reset" class="btn" hidden>Reset</button>
         <span class="sep">·</span>
         <a class="credit" href="https://unkernel.dev" target="_blank" rel="noopener">powered by unkernel</a>
       </div>
     </div>
 
     <input id="file-input" type="file" accept=".blend,.glb,.gltf" hidden />
+
+    <aside id="agent-popover" class="popover" role="dialog" aria-label="About unblender" hidden>
+      <div class="popover-head">
+        <span class="popover-title">Agent-first app</span>
+        <button id="btn-popover-close" class="icon-btn" aria-label="Dismiss">&times;</button>
+      </div>
+      <p class="popover-body">
+        Built to be driven by AI agents over WebMCP. Connect an agent to create or edit scenes, or click
+        <strong>Sample</strong> or <strong>Open…</strong> to preview a file directly.
+      </p>
+      <div class="popover-prompt">
+        <code id="agent-prompt-text"></code>
+        <button id="btn-copy-prompt" class="btn btn-sm">Copy</button>
+      </div>
+    </aside>
+
+    <button id="btn-agent-info" class="pill corner-pill" hidden>WebMCP</button>
 
     <div id="subtitle" hidden></div>
 
@@ -39,7 +61,6 @@
           <div class="progress-bar indeterminate" id="progress-bar"></div>
         </div>
         <button id="btn-retry" class="btn" hidden>Retry</button>
-        <pre id="error-log" hidden></pre>
       </div>
     </div>
 

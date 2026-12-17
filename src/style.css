@@ -14,6 +14,7 @@ html, body {
 .hud-top {
   position: fixed; top: 12px; left: 14px; right: 14px;
   display: flex; align-items: center; justify-content: space-between;
+  gap: 10px;
   pointer-events: none; z-index: 20;
 }
 
@@ -26,13 +27,14 @@ html, body {
   border-radius: 9px;
   padding: 6px 12px;
   font-size: 12.5px;
+  color: #eceef2;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
 }
 
 .brand { font-weight: 700; color: #fff; letter-spacing: -0.02em; }
 .muted {
   color: #9ea5b4;
-  max-width: 380px;
+  max-width: 320px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -40,7 +42,7 @@ html, body {
 .sep { color: rgba(255, 255, 255, 0.22); }
 
 .dot {
-  width: 8px; height: 8px; border-radius: 50%;
+  width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
   background: #f59e0b;
   transition: background 0.2s, box-shadow 0.2s;
 }
@@ -60,7 +62,10 @@ html, body {
 }
 .btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.15); }
 .btn:disabled { opacity: 0.42; cursor: default; }
+.btn-sm { padding: 3px 8px; font-size: 11px; flex-shrink: 0; }
 .select option { background: #1d1f24; color: #eceef2; }
+
+[hidden] { display: none !important; }
 
 .credit {
   color: #8f96a6;
@@ -68,6 +73,89 @@ html, body {
   font-size: 12px;
 }
 .credit:hover { color: #d5dae5; }
+
+.popover {
+  position: fixed;
+  left: 14px;
+  bottom: 14px;
+  width: min(330px, calc(100vw - 28px));
+  background: rgba(24, 26, 32, 0.90);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  padding: 12px 14px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.36);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 20;
+}
+
+.popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.popover-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #fff;
+  letter-spacing: -0.01em;
+}
+
+.icon-btn {
+  background: transparent;
+  border: none;
+  color: #8f96a6;
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.icon-btn:hover { color: #fff; background: rgba(255, 255, 255, 0.08); }
+
+.popover-body {
+  font-size: 12px;
+  line-height: 1.5;
+  color: #b4bac8;
+}
+.popover-body strong { color: #eceef2; font-weight: 600; }
+
+.popover-prompt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: rgba(12, 14, 18, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  padding: 5px 6px 5px 8px;
+}
+.popover-prompt code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  color: #cfd5e2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  user-select: all;
+}
+
+.corner-pill {
+  position: fixed;
+  left: 14px;
+  bottom: 14px;
+  z-index: 20;
+  cursor: pointer;
+  color: #9ea5b4;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 10px;
+}
+.corner-pill:hover { color: #fff; background: rgba(34, 37, 46, 0.92); }
 
 #subtitle {
   position: fixed; bottom: 34px; left: 50%; transform: translateX(-50%);
@@ -95,7 +183,7 @@ html, body {
 .overlay.hidden { opacity: 0; pointer-events: none; }
 
 .overlay-card {
-  width: min(360px, 90vw);
+  width: min(320px, 90vw);
   text-align: center;
   display: flex; flex-direction: column; gap: 10px; align-items: center;
 }
@@ -103,7 +191,7 @@ html, body {
 .overlay-card p { font-size: 13px; color: #9ea5b4; }
 
 .progress-track {
-  width: 240px; height: 4px; border-radius: 999px;
+  width: 220px; height: 4px; border-radius: 999px;
   background: rgba(255, 255, 255, 0.12); overflow: hidden;
 }
 .progress-bar {
@@ -118,19 +206,4 @@ html, body {
 @keyframes slide {
   0% { transform: translateX(-110%); }
   100% { transform: translateX(300%); }
-}
-
-#error-log {
-  margin-top: 8px;
-  text-align: left;
-  width: 100%;
-  max-height: 180px;
-  overflow: auto;
-  background: #111318;
-  border: 1px solid rgba(255,255,255,0.12);
-  border-radius: 6px;
-  padding: 8px;
-  font-size: 11px;
-  color: #fca5a5;
-  white-space: pre-wrap;
 }

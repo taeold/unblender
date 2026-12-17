@@ -6,8 +6,9 @@ export interface UnblenderBridge {
   writeGuestFile: (guestPath: string, bytes: Uint8Array) => Promise<void>;
   readGuestFile: (guestPath: string) => Promise<Uint8Array>;
   viewport: UnblenderViewport;
-  onSceneUpdated: (meta: SceneMeta, hasScene: boolean) => void;
-  setStatus: (state: "ready" | "busy" | "err", text: string, detail?: string) => void;
+  onSceneUpdated: (meta: SceneMeta, hasScene: boolean, label?: string) => void;
+  setStatus: (state: "ready" | "busy" | "err", text: string) => void;
+  getIdleLabel: () => string;
 }
 
 export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
@@ -49,7 +50,7 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
         required: ["id"],
       },
       execute: async (args: { id: string }) => {
-        bridge.setStatus("busy", `Importing ${args.id}…`);
+        bridge.setStatus("busy", "Importing…");
         try {
           const asset = await fetchAssetFiles(args.id);
           if (!imported.has(args.id)) {
@@ -58,7 +59,7 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
             }
             imported.add(args.id);
           }
-          bridge.setStatus("ready", "Blender 4.3 · Ready");
+          bridge.setStatus("ready", bridge.getIdleLabel());
           return {
             ok: true,
             id: asset.id,
@@ -70,7 +71,8 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
                 : `ub.import_asset("${asset.id}", location=(0,0,0))`,
           };
         } catch (err) {
-          bridge.setStatus("ready", "Blender 4.3 · Ready");
+          console.error("[unblender] import_asset failed:", args.id, err);
+          bridge.setStatus("err", "Couldn't import asset.");
           throw err;
         }
       },
@@ -88,14 +90,12 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
         required: ["code"],
       },
       execute: async (args: { code: string; export?: boolean }) => {
-        bridge.setStatus("busy", "Running bpy…");
+        bridge.setStatus("busy", "Updating…");
         try {
           const res = await bridge.rpc({ op: "run_bpy", code: args.code, export: args.export !== false });
           if (!res.ok) {
-            const msg = String(res.error || "bpy execution failed").trim();
-            const short = msg.split("\n").pop()?.slice(0, 72) || "bpy error";
-            console.error("[unblender] run_bpy failed:\n" + msg);
-            bridge.setStatus("err", short, msg);
+            console.error("[unblender] run_bpy failed:\n" + String(res.error || ""));
+            bridge.setStatus("err", "Couldn't update scene.");
             return res;
           }
           if (res.ubm_bytes > 0) {
@@ -110,13 +110,12 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
             await bridge.viewport.updateMeta(res.scene);
             bridge.onSceneUpdated(res.scene, bridge.viewport.hasLoadedScene());
           }
-          const totalS = Number(((res.exec_s ?? 0) + (res.export_s ?? 0)).toFixed(2));
-          bridge.setStatus("ready", `Blender 4.3 · ${totalS}s`);
+          console.log("[unblender] run_bpy:", { exec_s: res.exec_s, export_s: res.export_s, ubm_bytes: res.ubm_bytes });
+          bridge.setStatus("ready", bridge.getIdleLabel());
           return res;
-        } catch (err: any) {
-          const msg = String(err?.message || err || "bpy error");
+        } catch (err) {
           console.error("[unblender] run_bpy exception:", err);
-          bridge.setStatus("err", msg.slice(0, 72), String(err?.stack || msg));
+          bridge.setStatus("err", "Couldn't update scene.");
           throw err;
         }
       },

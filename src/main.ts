@@ -10,6 +10,17 @@ const SNAP_URL =
   (import.meta.env.VITE_SNAPSHOT_URL as string | undefined) ||
   "/blender-warm.snap";
 const SNAP_MEM_MIB = 2048;
+const POPOVER_KEY = "unblender.popoverDismissed";
+
+const SAMPLE_URL = "/sample.blend";
+const SAMPLE_META: SceneMeta = {
+  frame_range: [1, 120],
+  fps: 24,
+  cuts: [
+    { name: "Wide", location: [2.1, -4.3, 1.85], target: [0, 0, 0.62], lens_mm: 38, start_frame: 1, end_frame: 60 },
+    { name: "Close-up", location: [0.95, -2.85, 1.25], target: [0, 0, 0.82], lens_mm: 52, start_frame: 61, end_frame: 120 },
+  ],
+};
 
 const canvas = document.getElementById("viewport") as HTMLCanvasElement;
 const subtitleEl = document.getElementById("subtitle") as HTMLElement;
@@ -17,18 +28,24 @@ const statusDot = document.getElementById("status-dot") as HTMLElement;
 const statusText = document.getElementById("status-text") as HTMLElement;
 const cutSelect = document.getElementById("cut-select") as HTMLSelectElement;
 const btnPlay = document.getElementById("btn-play") as HTMLButtonElement;
+const btnSample = document.getElementById("btn-sample") as HTMLButtonElement;
 const btnOpen = document.getElementById("btn-open") as HTMLButtonElement;
 const btnDlGlb = document.getElementById("btn-dl-glb") as HTMLButtonElement;
 const btnDlBlend = document.getElementById("btn-dl-blend") as HTMLButtonElement;
 const btnReset = document.getElementById("btn-reset") as HTMLButtonElement;
 const fileInput = document.getElementById("file-input") as HTMLInputElement;
 
+const agentPopover = document.getElementById("agent-popover") as HTMLElement;
+const btnPopoverClose = document.getElementById("btn-popover-close") as HTMLButtonElement;
+const agentPromptText = document.getElementById("agent-prompt-text") as HTMLElement;
+const btnCopyPrompt = document.getElementById("btn-copy-prompt") as HTMLButtonElement;
+const btnAgentInfo = document.getElementById("btn-agent-info") as HTMLButtonElement;
+
 const overlay = document.getElementById("overlay") as HTMLElement;
 const overlayTitle = document.getElementById("overlay-title") as HTMLElement;
 const overlayText = document.getElementById("overlay-text") as HTMLElement;
-const progressBar = document.getElementById("progress-bar") as HTMLElement;
+const progressTrack = document.getElementById("progress-track") as HTMLElement;
 const btnRetry = document.getElementById("btn-retry") as HTMLButtonElement;
-const errorLog = document.getElementById("error-log") as HTMLPreElement;
 
 const viewport = new UnblenderViewport(canvas, subtitleEl);
 let vm: KernelHandle | null = null;
@@ -36,43 +53,77 @@ let cachedSnapRaw: Uint8Array | null = null;
 let cachedDistro: { bootUrl: string; totalBytes: number; etag: string; digest: string } | null = null;
 let hasScene = false;
 let hasAnimations = false;
+let sceneLabel = "Ready";
 let activeMemMiB = SNAP_MEM_MIB;
-let activeBootMode: "snapshot" | "cold-fallback" = "snapshot";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function setStatus(state: "ready" | "busy" | "err", text: string, detail?: string) {
-  statusDot.className = `dot ${state}`;
-  statusText.textContent = text;
-  statusText.title = detail || text;
+// Agent-first popover setup
+const pageUrl = `${window.location.origin}${window.location.pathname}`;
+const promptString = `Open ${pageUrl} with WebMCP and build a 3D scene.`;
+agentPromptText.textContent = promptString;
+
+function showPopover(visible: boolean) {
+  agentPopover.hidden = !visible;
+  btnAgentInfo.hidden = visible;
+  try {
+    if (visible) sessionStorage.removeItem(POPOVER_KEY);
+    else sessionStorage.setItem(POPOVER_KEY, "1");
+  } catch {}
 }
 
-function setProgress(pct: number | "indeterminate") {
-  if (pct === "indeterminate") {
-    progressBar.classList.add("indeterminate");
-    progressBar.style.width = "";
-  } else {
-    progressBar.classList.remove("indeterminate");
-    progressBar.style.width = `${Math.max(0, Math.min(100, pct)).toFixed(1)}%`;
+function revealPopoverAfterBoot() {
+  let dismissed = false;
+  try {
+    dismissed = sessionStorage.getItem(POPOVER_KEY) === "1";
+  } catch {}
+  showPopover(!dismissed);
+}
+
+btnPopoverClose.addEventListener("click", () => showPopover(false));
+btnAgentInfo.addEventListener("click", () => showPopover(true));
+btnCopyPrompt.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(promptString);
+    btnCopyPrompt.textContent = "Copied";
+    setTimeout(() => {
+      btnCopyPrompt.textContent = "Copy";
+    }, 1500);
+  } catch {
+    btnCopyPrompt.textContent = "Select text";
+    setTimeout(() => {
+      btnCopyPrompt.textContent = "Copy";
+    }, 1500);
   }
+});
+
+function setStatus(state: "ready" | "busy" | "err", text: string) {
+  statusDot.className = `dot ${state}`;
+  statusText.textContent = text;
 }
 
 function setControls(ready: boolean) {
+  btnSample.disabled = !ready;
   btnOpen.disabled = !ready;
-  btnReset.disabled = !ready;
-  btnDlGlb.disabled = !(ready && hasScene);
-  btnDlBlend.disabled = !(ready && hasScene);
+  const showSceneActions = ready && hasScene;
+  btnDlGlb.hidden = !showSceneActions;
+  btnDlBlend.hidden = !showSceneActions;
+  btnReset.hidden = !showSceneActions;
 }
 
-function updateCutsUi(meta: SceneMeta, sceneLoaded: boolean) {
+function updateCutsUi(meta: SceneMeta, sceneLoaded: boolean, label?: string) {
   hasScene = sceneLoaded;
   hasAnimations = Boolean(meta.has_animations);
+  if (label !== undefined) sceneLabel = label;
+  else if (!sceneLoaded) sceneLabel = "Ready";
+  else if (sceneLabel === "Ready") sceneLabel = "Scene";
   setControls(Boolean(vm));
+
   const cuts = meta.cuts || [];
   if (cuts.length > 0) {
     cutSelect.innerHTML =
-      `<option value="__orbit__">Free Orbit</option>` +
-      cuts.map((c) => `<option value="${c.name}">${c.name} (${c.lens_mm}mm)</option>`).join("");
+      `<option value="__orbit__">Free orbit</option>` +
+      cuts.map((c) => `<option value="${c.name}">${c.name}</option>`).join("");
     cutSelect.value = cuts[0].name;
     cutSelect.hidden = false;
     btnPlay.hidden = false;
@@ -96,23 +147,37 @@ btnPlay.addEventListener("click", async () => {
   const next = !viewport.isPlaying();
   if (next && hasAnimations && !viewport.hasMixer()) {
     try {
-      setStatus("busy", "Preparing animation (.glb)…");
+      setStatus("busy", "Loading animation…");
       const res = await rpc({ op: "export_glb" });
       if (!res.ok || !(res.glb_bytes > 0)) {
-        setStatus("err", String(res.error || "Animation export failed").slice(0, 72));
+        console.error("[unblender] animation export failed:", res.error);
+        setStatus("err", "Couldn't load animation.");
         return;
       }
       const glb = await readGuestFile("/work/out/scene.glb");
       await viewport.loadGlb(glb, res.scene || {});
-      setStatus("ready", `Blender 4.3 · ${res.export_s ?? 0}s`);
-    } catch (err: any) {
-      setStatus("err", String(err?.message || err).slice(0, 72));
+      setStatus("ready", sceneLabel);
+    } catch (err) {
+      console.error("[unblender] animation load error:", err);
+      setStatus("err", "Couldn't load animation.");
       return;
     }
   }
   viewport.setPlaying(next);
   btnPlay.textContent = next ? "Pause" : "Play";
 });
+
+function showFatalOverlay(message: string) {
+  setControls(false);
+  agentPopover.hidden = true;
+  btnAgentInfo.hidden = true;
+  overlayTitle.textContent = "Blender in browser";
+  overlayText.textContent = message;
+  progressTrack.hidden = true;
+  btnRetry.hidden = false;
+  overlay.classList.remove("hidden");
+  setStatus("err", message);
+}
 
 async function writeGuestFile(guestPath: string, bytes: Uint8Array): Promise<void> {
   if (!vm) throw new Error("VM not booted");
@@ -135,32 +200,31 @@ async function readGuestFile(guestPath: string): Promise<Uint8Array> {
   return out;
 }
 
-async function waitForDaemon(onTick?: (elapsedSec: number) => void, timeoutSec = 180): Promise<string> {
+async function waitForDaemon(timeoutSec = 180): Promise<string> {
   if (!vm) throw new Error("VM not booted");
   for (let i = 0; i < timeoutSec; i++) {
     const chk = await vm.exec("sh", ["-c", "[ -f /tmp/unblender.ready ] && cat /tmp/unblender.ready || true"], {
       user: "root",
     });
     if (chk.stdout.trim()) return chk.stdout.trim();
-    onTick?.(i);
     await sleep(1000);
   }
   const log = await vm.exec("sh", ["-c", "tail -n 20 /tmp/daemon.log 2>/dev/null || true"], { user: "root" });
   throw new Error(`Blender daemon timed out. ${log.stdout.trim()}`);
 }
 
-async function startDaemon(onTick?: (elapsedSec: number) => void): Promise<string> {
+async function startDaemon(): Promise<string> {
   if (!vm) throw new Error("VM not booted");
   await vm.exec(
     "sh",
     ["-c", "rm -f /tmp/unblender.ready /tmp/unblender.sock && nohup setsid /usr/local/bin/unblender-start </dev/null >/tmp/daemon.log 2>&1 &"],
     { user: "root" }
   );
-  return waitForDaemon(onTick);
+  return waitForDaemon();
 }
 
-async function diagnoseDaemonCrash(): Promise<string> {
-  if (!vm) return "VM stopped";
+async function diagnoseDaemonCrash(): Promise<{ isOom: boolean; detail: string }> {
+  if (!vm) return { isOom: false, detail: "VM stopped" };
   try {
     const diag = await vm.exec(
       "sh",
@@ -171,12 +235,13 @@ async function diagnoseDaemonCrash(): Promise<string> {
       { user: "root" }
     );
     const out = diag.stdout.trim();
-    if (/oom|killed process|out of memory/i.test(out)) {
-      return `Blender ran out of memory (${activeMemMiB} MiB + zram)`;
-    }
-    return out.replace(/\s+/g, " ").slice(0, 140) || "Blender daemon crashed";
+    const isOom = /oom|killed process|out of memory/i.test(out);
+    return {
+      isOom,
+      detail: isOom ? `OOM (${activeMemMiB} MiB + zram)` : out.replace(/\s+/g, " ").slice(0, 140) || "daemon crashed",
+    };
   } catch {
-    return "Blender daemon disconnected";
+    return { isOom: false, detail: "daemon disconnected" };
   }
 }
 
@@ -189,14 +254,22 @@ async function rpc(payload: Record<string, unknown>): Promise<any> {
   });
   const txt = (res.stdout || "").trim();
   if (!txt) {
-    const reason = await diagnoseDaemonCrash();
-    console.error("[unblender] Empty RPC reply:", { exitCode: res.exitCode, stderr: res.stderr, reason });
-    // Auto-restart daemon in background so user doesn't have to reload the page
-    setStatus("busy", `${reason} - restarting…`, reason);
+    const { isOom, detail } = await diagnoseDaemonCrash();
+    console.error("[unblender] Empty RPC reply:", { exitCode: res.exitCode, stderr: res.stderr, detail });
+    setControls(false);
+    setStatus("busy", isOom ? "Out of memory. Restarting…" : "Restarting…");
     void startDaemon()
-      .then((ver) => setStatus("ready", `Blender ${ver} · Restarted (scene reset)`))
-      .catch((e) => setStatus("err", "Restart failed - click Retry", String(e)));
-    throw new Error(reason);
+      .then((ver) => {
+        console.log("[unblender] Daemon restarted:", ver);
+        viewport.resetToStarter();
+        updateCutsUi({}, false, "Ready");
+        setStatus("ready", "Ready");
+      })
+      .catch((e) => {
+        console.error("[unblender] Daemon restart failed:", e);
+        showFatalOverlay("Blender stopped.");
+      });
+    throw new Error(detail);
   }
   return JSON.parse(txt);
 }
@@ -214,37 +287,78 @@ async function triggerDownload(guestPath: string, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
+btnSample.addEventListener("click", async () => {
+  if (!vm) return;
+  try {
+    setControls(false);
+    setStatus("busy", "Loading sample…");
+    viewport.setPlaying(false);
+    btnPlay.textContent = "Play";
+    const t0 = performance.now();
+    const resp = await fetch(SAMPLE_URL);
+    if (!resp.ok) throw new Error(`Sample HTTP ${resp.status}`);
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    const guestPath = "/work/uploads/sample.blend";
+    await vm.exec("sh", ["-c", "rm -rf /work/uploads/* && mkdir -p /work/uploads"], { user: "root" });
+    await writeGuestFile(guestPath, bytes);
+    const openRes = await rpc({ op: "open_blend", filepath: guestPath, export: false });
+    if (!openRes.ok) throw new Error(openRes.error || "open failed");
+    const expRes = await rpc({ op: "export_ubm", include_objects: false });
+    if (!expRes.ok || !(expRes.ubm_bytes > 0)) throw new Error(expRes.error || "export failed");
+    const ubm = await readGuestFile("/work/out/scene.ubm");
+    await viewport.loadUbm(ubm, SAMPLE_META);
+    updateCutsUi(SAMPLE_META, true, "Sample");
+    console.log("[unblender] sample loaded:", {
+      ms: Math.round(performance.now() - t0),
+      open_s: openRes.exec_s,
+      extract_s: expRes.export_s,
+      ubm_bytes: expRes.ubm_bytes,
+    });
+    setStatus("ready", "Sample");
+  } catch (err) {
+    console.error("[unblender] sample error:", err);
+    if (!statusText.textContent?.includes("Restarting")) {
+      setControls(true);
+      setStatus("err", "Couldn't load sample.");
+    }
+  }
+});
+
 btnDlGlb.addEventListener("click", async () => {
   if (!vm || !hasScene) return;
   try {
-    setStatus("busy", "Exporting .glb…");
+    setStatus("busy", "Exporting…");
     const res = await rpc({ op: "export_glb" });
     if (!res.ok || !(res.glb_bytes > 0)) {
-      setStatus("err", String(res.error || "GLB export failed").slice(0, 72), String(res.error || ""));
+      console.error("[unblender] export_glb failed:", res.error);
+      setStatus("err", "Couldn't export file.");
       return;
     }
-    setStatus("busy", `Downloading .glb (${(res.glb_bytes / 1048576).toFixed(1)} MB)…`);
     await triggerDownload("/work/out/scene.glb", "scene.glb");
-    setStatus("ready", `Exported .glb · ${res.export_s ?? 0}s`);
-  } catch (err: any) {
-    setStatus("err", String(err?.message || err).slice(0, 72), String(err?.stack || err));
+    console.log("[unblender] exported .glb:", { export_s: res.export_s, bytes: res.glb_bytes });
+    setStatus("ready", sceneLabel);
+  } catch (err) {
+    console.error("[unblender] export_glb error:", err);
+    if (!statusText.textContent?.includes("Restarting")) setStatus("err", "Couldn't export file.");
   }
 });
 
 btnDlBlend.addEventListener("click", async () => {
   if (!vm || !hasScene) return;
   try {
-    setStatus("busy", "Saving .blend…");
+    setStatus("busy", "Saving…");
     const res = await rpc({ op: "save_blend" });
     if (!res.ok) {
-      setStatus("err", String(res.error || "Save failed").slice(0, 72), String(res.error || ""));
+      console.error("[unblender] save_blend failed:", res.error);
+      setStatus("err", "Couldn't save file.");
       return;
     }
-    setStatus("busy", `Downloading .blend (${((res.blend_bytes || 0) / 1048576).toFixed(1)} MB)…`);
     await triggerDownload("/work/out/scene.blend", "scene.blend");
-    setStatus("ready", `Saved .blend · ${res.save_s ?? 0}s`);
-  } catch (err: any) {
-    setStatus("err", String(err?.message || err).slice(0, 72), String(err?.stack || err));
+    console.log("[unblender] saved .blend:", { save_s: res.save_s, bytes: res.blend_bytes });
+    setStatus("ready", sceneLabel);
+  } catch (err) {
+    console.error("[unblender] save_blend error:", err);
+    if (!statusText.textContent?.includes("Restarting")) setStatus("err", "Couldn't save file.");
   }
 });
 
@@ -256,76 +370,93 @@ fileInput.addEventListener("change", async () => {
   const safe = f.name.replace(/[^a-zA-Z0-9._-]/g, "_");
   const lower = safe.toLowerCase();
   if (lower.endsWith(".zip")) {
-    setStatus("err", "Unzip first and open a .blend or .glb file");
+    setStatus("err", "Unzip first, then open the .blend file.");
     return;
   }
+  if (!lower.endsWith(".blend") && !lower.endsWith(".glb") && !lower.endsWith(".gltf")) {
+    setStatus("err", "Choose a .blend or .glb file.");
+    return;
+  }
+
   const tAll0 = performance.now();
-  const sizeMB = (f.size / 1048576).toFixed(1);
   try {
-    setStatus("busy", `Reading ${safe} (${sizeMB} MB)…`);
+    setControls(false);
+    setStatus("busy", "Opening…");
     const bytes = new Uint8Array(await f.arrayBuffer());
-    setStatus("busy", `Uploading ${safe} (${sizeMB} MB)…`);
-    // Clear previous uploads so old .blend files don't accumulate in guest RAM/tmpfs
     await vm.exec("sh", ["-c", "rm -rf /work/uploads/* && mkdir -p /work/uploads"], { user: "root" });
     const guestPath = `/work/uploads/${safe}`;
     await writeGuestFile(guestPath, bytes);
+
     if (lower.endsWith(".blend")) {
-      setStatus("busy", `Opening ${safe} in Blender…`);
       const openRes = await rpc({ op: "open_blend", filepath: guestPath, export: false });
       if (!openRes.ok) {
-        const msg = String(openRes.error || "Failed to open .blend").trim();
-        console.error("[unblender] open_blend failed:\n" + msg);
-        setStatus("err", msg.split("\n").pop()?.slice(0, 72) || "Open failed", msg);
+        console.error("[unblender] open_blend failed:\n" + String(openRes.error || ""));
+        setControls(true);
+        setStatus("err", "Couldn't open file.");
         return;
       }
-      const meshHint = openRes.mesh_count ? `${openRes.mesh_count} meshes` : "meshes";
-      const vertHint = openRes.verts ? ` (${(openRes.verts / 1000).toFixed(0)}k verts)` : "";
-      setStatus("busy", `Extracting ${meshHint}${vertHint}…`);
       const expRes = await rpc({ op: "export_ubm", include_objects: false });
       if (!expRes.ok) {
-        const msg = String(expRes.error || "Mesh preview failed").trim();
-        console.error("[unblender] export_ubm failed:\n" + msg);
-        setStatus("err", msg.split("\n").pop()?.slice(0, 72) || "Preview failed", msg);
+        console.error("[unblender] export_ubm failed:\n" + String(expRes.error || ""));
+        setControls(true);
+        setStatus("err", "Couldn't open file.");
         return;
       }
       if (expRes.ubm_bytes > 0) {
-        setStatus("busy", `Transferring preview (${(expRes.ubm_bytes / 1048576).toFixed(1)} MB)…`);
         const ubm = await readGuestFile("/work/out/scene.ubm");
-        setStatus("busy", `Rendering ${expRes.mesh_count ?? 0} meshes…`);
         await viewport.loadUbm(ubm, expRes.scene || {});
-        updateCutsUi(expRes.scene || {}, true);
-        const totalS = ((performance.now() - tAll0) / 1000).toFixed(2);
-        setStatus(
-          "ready",
-          `Opened ${safe} · ${totalS}s (${expRes.mesh_count ?? 0} meshes)`,
-          `open=${openRes.exec_s}s extract=${expRes.export_s}s size=${(expRes.ubm_bytes / 1048576).toFixed(2)} MB verts=${expRes.verts ?? 0} tris=${expRes.tris ?? 0}`
-        );
+        updateCutsUi(expRes.scene || {}, true, f.name);
+        console.log("[unblender] opened .blend:", {
+          file: f.name,
+          totalMs: Math.round(performance.now() - tAll0),
+          open_s: openRes.exec_s,
+          extract_s: expRes.export_s,
+          ubmMB: Number((expRes.ubm_bytes / 1048576).toFixed(2)),
+          meshes: expRes.mesh_count,
+          verts: expRes.verts,
+          tris: expRes.tris,
+        });
+        setStatus("ready", f.name);
       } else {
-        setStatus("err", "No exportable meshes in .blend");
+        setControls(true);
+        setStatus("err", "No 3D meshes found in file.");
       }
-    } else if (lower.endsWith(".glb") || lower.endsWith(".gltf")) {
-      setStatus("busy", `Importing ${safe}…`);
-      await webmcp.run_bpy({ code: `ub.reset()\nbpy.ops.import_scene.gltf(filepath="${guestPath}")` });
     } else {
-      setStatus("err", `Unsupported file: ${safe} (use .blend or .glb)`);
+      const res = await webmcp.run_bpy({ code: `ub.reset()\nbpy.ops.import_scene.gltf(filepath="${guestPath}")` });
+      if (res?.ok) {
+        sceneLabel = f.name;
+        setStatus("ready", f.name);
+      }
+      setControls(true);
     }
-  } catch (err: any) {
-    const msg = String(err?.message || err || "Open failed");
+  } catch (err) {
     console.error("[unblender] file open error:", err);
-    if (!statusText.textContent?.includes("restarting")) {
-      setStatus("err", msg.slice(0, 72), String(err?.stack || msg));
+    if (!statusText.textContent?.includes("Restarting")) {
+      setControls(true);
+      setStatus("err", "Couldn't open file.");
     }
   }
 });
 
 btnReset.addEventListener("click", async () => {
   if (!vm) return;
-  setStatus("busy", "Resetting…");
-  await vm.exec("sh", ["-c", "rm -rf /work/uploads/* /work/out/* /tmp/ub_undo/*"], { user: "root" });
-  await rpc({ op: "run_bpy", code: "ub.reset()", export: false });
-  viewport.resetToStarter();
-  updateCutsUi({}, false);
-  setStatus("ready", `Blender 4.3 · ${activeMemMiB} MiB`);
+  try {
+    setControls(false);
+    setStatus("busy", "Resetting…");
+    viewport.setPlaying(false);
+    btnPlay.textContent = "Play";
+    await vm.exec("sh", ["-c", "rm -rf /work/uploads/* /work/out/* /tmp/ub_undo/*"], { user: "root" });
+    await rpc({ op: "run_bpy", code: "ub.reset()", export: false, undo: false });
+    viewport.resetToStarter();
+    updateCutsUi({}, false, "Ready");
+    setStatus("ready", "Ready");
+  } catch (err) {
+    console.error("[unblender] reset error:", err);
+    if (!statusText.textContent?.includes("Restarting")) {
+      setControls(true);
+      setStatus("err", "Couldn't reset scene.");
+    }
+  }
 });
 
 const webmcp = registerUnblenderWebMcp({
@@ -335,6 +466,7 @@ const webmcp = registerUnblenderWebMcp({
   viewport,
   onSceneUpdated: updateCutsUi,
   setStatus,
+  getIdleLabel: () => sceneLabel,
 });
 
 async function resolveDistro(): Promise<{ bootUrl: string; totalBytes: number; etag: string; digest: string }> {
@@ -362,7 +494,6 @@ async function fetchSnapshotRaw(cacheKey?: string, forceReload = false): Promise
   const t0 = performance.now();
   if (cachedSnapRaw && !forceReload) return { raw: cachedSnapRaw, wireBytes: 0, encoding: "cached", fetchMs: 0 };
   const url = cacheKey && !SNAP_URL.includes("?") ? `${SNAP_URL}?v=${encodeURIComponent(cacheKey)}` : SNAP_URL;
-  // Native browser Content-Encoding (zstd preferred, gzip fallback) in C++
   const res = await fetch(url, forceReload ? { cache: "reload" } : undefined);
   if (!res.ok) throw new Error(`Snapshot HTTP ${res.status}`);
   const buf = await res.arrayBuffer();
@@ -376,10 +507,11 @@ async function fetchSnapshotRaw(cacheKey?: string, forceReload = false): Promise
 }
 
 function isMobileDevice(): boolean {
-  return (
-    typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches ||
-    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent ?? "")
-  );
+  const coarseOnly =
+    typeof matchMedia === "function" &&
+    matchMedia("(pointer: coarse)").matches &&
+    matchMedia("(hover: none)").matches;
+  return coarseOnly || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent ?? "");
 }
 
 function isMemoryError(err: unknown): boolean {
@@ -395,11 +527,8 @@ async function bootColdFallback(
   lowMem: boolean,
   tTotal0: number
 ): Promise<void> {
-  activeBootMode = "cold-fallback";
   cachedSnapRaw = null;
-  const label = lowMem ? `low-memory mode (${reason})` : `cold boot (${reason})`;
-  overlayText.textContent = `Starting Blender - ${label}…`;
-  setProgress("indeterminate");
+  console.log("[unblender] Cold boot fallback:", { preferredMiB, reason, lowMem });
 
   const startMiB = Math.max(512, Math.min(preferredMiB, 2048));
   let reportedMiB = startMiB;
@@ -415,15 +544,14 @@ async function bootColdFallback(
     },
   });
   activeMemMiB = reportedMiB;
-  const ver = await startDaemon((sec) => {
-    if (sec > 0 && sec % 3 === 0) {
-      overlayText.textContent = `Starting Blender (${reportedMiB} MiB + zram)… ${sec}s`;
-    }
-  });
+  const ver = await startDaemon();
   const totalMs = Math.round(performance.now() - tTotal0);
+
   overlay.classList.add("hidden");
-  setStatus("ready", `Blender ${ver} · ${reportedMiB} MiB · ${(totalMs / 1000).toFixed(1)}s`, reason);
+  sceneLabel = "Ready";
+  setStatus("ready", "Ready");
   setControls(true);
+  revealPopoverAfterBoot();
 
   const metrics = {
     mode: "cold-fallback",
@@ -441,13 +569,18 @@ async function bootColdFallback(
 
 async function boot() {
   const tTotal0 = performance.now();
+  hasScene = false;
+  hasAnimations = false;
+  sceneLabel = "Ready";
   setControls(false);
+  agentPopover.hidden = true;
+  btnAgentInfo.hidden = true;
   overlay.classList.remove("hidden");
+  progressTrack.hidden = false;
   btnRetry.hidden = true;
-  errorLog.hidden = true;
   overlayTitle.textContent = "Blender in browser";
   overlayText.textContent = "Loading…";
-  setProgress("indeterminate");
+  setStatus("busy", "Loading…");
 
   if (vm) {
     try {
@@ -460,15 +593,12 @@ async function boot() {
     const autoMem = autoMemoryMiB();
     const mobile = isMobileDevice();
     const devMem = (navigator as any).deviceMemory as number | undefined;
-    // Only skip the 2 GiB snapshot up front on mobile or <=2 GB devices.
-    // Some desktop browsers clamp navigator.deviceMemory to 4 GB for privacy; on desktop,
-    // attempt the 2 GiB snapshot and let a real RangeError/allocation failure trigger fallback.
     const skipSnapUpFront = mobile || (typeof devMem === "number" && devMem <= 2);
 
     const distro = await resolveDistro();
     if (skipSnapUpFront) {
       const reason = mobile ? "mobile device" : `device reports ${devMem} GB`;
-      console.log("[unblender] Skipping 2 GiB snapshot up front:", { autoMem, mobile, devMem });
+      console.log("[unblender] Skipping 2 GiB snapshot:", { autoMem, mobile, devMem });
       await bootColdFallback(distro.bootUrl, Math.max(autoMem.mib, 512), reason, true, tTotal0);
       return;
     }
@@ -477,19 +607,15 @@ async function boot() {
 
     const tryRestore = async (forceReload: boolean) => {
       const snapData = await fetchSnapshotRaw(snapKey, forceReload);
-      overlayText.textContent = "Restoring…";
-      setProgress("indeterminate");
-
       const tDec0 = performance.now();
-      const snapRaw = snapData.raw;
-      const snap = decodeSnapshot(snapRaw);
-      cachedSnapRaw = null; // Free encoded snapshot buffer immediately (~300-350 MiB)
+      const snap = decodeSnapshot(snapData.raw);
+      cachedSnapRaw = null;
       const decodeMs = Math.round(performance.now() - tDec0);
 
       const savedStamp = snap.disks?.[0]?.stamp || "";
       const savedEtag = savedStamp.match(/"[^"]+"$/)?.[0] || "";
       if (savedEtag && distro.etag && savedEtag !== distro.etag) {
-        throw new Error(`stale snapshot (ETag mismatch)`);
+        throw new Error("stale snapshot (ETag mismatch)");
       }
 
       const tRes0 = performance.now();
@@ -510,8 +636,7 @@ async function boot() {
         restored = await tryRestore(false);
       } catch (firstErr: any) {
         if (!isMemoryError(firstErr)) {
-          console.warn("[unblender] Snapshot restore failed, retrying with fresh fetch:", firstErr);
-          overlayText.textContent = "Refreshing snapshot…";
+          console.warn("[unblender] Snapshot restore failed, retrying fresh fetch:", firstErr);
           restored = await tryRestore(true);
         } else {
           throw firstErr;
@@ -521,14 +646,15 @@ async function boot() {
       const { snapData, decodeMs, restoreMs } = restored;
       const totalMs = Math.round(performance.now() - tTotal0);
       activeMemMiB = SNAP_MEM_MIB;
-      activeBootMode = "snapshot";
 
       overlay.classList.add("hidden");
-      setStatus("ready", `Blender 4.3 · ${(totalMs / 1000).toFixed(2)}s`);
+      sceneLabel = "Ready";
+      setStatus("ready", "Ready");
       setControls(true);
+      revealPopoverAfterBoot();
 
       const metrics: Record<string, unknown> = {
-        mode: activeBootMode,
+        mode: "snapshot",
         distro: distro.bootUrl,
         memoryMiB: SNAP_MEM_MIB,
         zram: true,
@@ -543,7 +669,6 @@ async function boot() {
       (window as any).__BOOT_METRICS = metrics;
       console.log("[unblender] READY:", metrics);
 
-      // Warm the first vsock/socat exec lazily in background without blocking UI ready state
       const tPing0 = performance.now();
       void rpc({ op: "ping" })
         .then((ping) => {
@@ -560,13 +685,9 @@ async function boot() {
       console.warn("[unblender] Snapshot restore failed, falling back to cold boot:", { memErr, reason, snapErr });
       await bootColdFallback(distro.bootUrl, memErr ? 1024 : SNAP_MEM_MIB, reason, memErr, tTotal0);
     }
-  } catch (err: any) {
+  } catch (err) {
     console.error("[unblender] boot failed:", err);
-    setStatus("err", "Boot failed", String(err?.stack || err));
-    overlayText.textContent = "Failed to start Blender";
-    errorLog.textContent = String(err?.stack || err);
-    errorLog.hidden = false;
-    btnRetry.hidden = false;
+    showFatalOverlay("Couldn't start Blender.");
   }
 }
 
