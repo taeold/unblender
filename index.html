@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Blender in browser</title>
+  </head>
+  <body>
+    <canvas id="viewport"></canvas>
+
+    <div class="hud-top">
+      <div class="pill">
+        <span class="dot" id="status-dot"></span>
+        <span class="brand">unblender</span>
+        <span class="sep">·</span>
+        <span class="muted" id="status-text">Loading…</span>
+        <select id="cut-select" class="select" hidden></select>
+        <button id="btn-play" class="btn" hidden>Play</button>
+      </div>
+      <div class="pill">
+        <button id="btn-open" class="btn" disabled>Open…</button>
+        <button id="btn-dl-glb" class="btn" disabled>Download .glb</button>
+        <button id="btn-dl-blend" class="btn" disabled>Download .blend</button>
+        <button id="btn-reset" class="btn" disabled>Reset</button>
+        <span class="sep">·</span>
+        <a class="credit" href="https://unkernel.dev" target="_blank" rel="noopener">powered by unkernel</a>
+      </div>
+    </div>
+
+    <input id="file-input" type="file" accept=".blend,.glb,.gltf" hidden />
+
+    <div id="subtitle" hidden></div>
+
+    <div id="overlay" class="overlay">
+      <div class="overlay-card">
+        <h1 id="overlay-title">Blender in browser</h1>
+        <p id="overlay-text">Loading…</p>
+        <div class="progress-track" id="progress-track">
+          <div class="progress-bar indeterminate" id="progress-bar"></div>
+        </div>
+        <button id="btn-retry" class="btn" hidden>Retry</button>
+        <pre id="error-log" hidden></pre>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
