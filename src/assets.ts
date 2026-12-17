@@ -133,9 +133,9 @@ export async function fetchAssetFiles(assetId: string): Promise<DownloadedAsset>
   if (cached) return cached;
 
   const [models, textures, hdris] = await Promise.all([getModels(), getTextures(), getHdris()]);
-  const isModel = Boolean(models[assetId]);
-  const isTexture = Boolean(textures[assetId]);
-  const isHdri = Boolean(hdris[assetId]);
+  const isModel = Object.prototype.hasOwnProperty.call(models, assetId);
+  const isTexture = Object.prototype.hasOwnProperty.call(textures, assetId);
+  const isHdri = Object.prototype.hasOwnProperty.call(hdris, assetId);
   if (!isModel && !isTexture && !isHdri) {
     throw new Error(`Asset '${assetId}' not found. Call search_assets first.`);
   }

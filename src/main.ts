@@ -156,9 +156,17 @@ function updateCutsUi(meta: SceneMeta, sceneLoaded: boolean, label?: string) {
 
   const cuts = meta.cuts || [];
   if (cuts.length > 0) {
-    cutSelect.innerHTML =
-      `<option value="__orbit__">Free orbit</option>` +
-      cuts.map((c) => `<option value="${c.name}">${c.name}</option>`).join("");
+    cutSelect.replaceChildren();
+    const orbitOpt = document.createElement("option");
+    orbitOpt.value = "__orbit__";
+    orbitOpt.textContent = "Free orbit";
+    cutSelect.appendChild(orbitOpt);
+    for (const c of cuts) {
+      const opt = document.createElement("option");
+      opt.value = c.name;
+      opt.textContent = c.name;
+      cutSelect.appendChild(opt);
+    }
     cutSelect.value = cuts[0].name;
     cutSelect.hidden = false;
     btnPlay.hidden = !hasAnimations && cuts.length < 2;
@@ -217,7 +225,7 @@ function showFatalOverlay(message: string) {
 async function writeGuestFile(guestPath: string, bytes: Uint8Array): Promise<void> {
   if (!vm) throw new Error("VM not booted");
   const dir = guestPath.slice(0, guestPath.lastIndexOf("/")) || "/";
-  await vm.exec("sh", ["-c", `mkdir -p "${dir}" && cat > "${guestPath}"`], { user: "root", input: bytes });
+  await vm.exec("sh", ["-c", 'mkdir -p "$1" && cat > "$2"', "_", dir, guestPath], { user: "root", input: bytes });
 }
 
 async function readGuestFile(guestPath: string): Promise<Uint8Array> {

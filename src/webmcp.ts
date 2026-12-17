@@ -100,8 +100,15 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
         try {
           const asset = await fetchAssetFiles(args.id);
           if (!imported.has(args.id)) {
+            if (!/^[A-Za-z0-9._-]+$/.test(args.id) || args.id.includes("..")) {
+              throw new Error(`Invalid asset id: ${args.id}`);
+            }
             for (const f of asset.files) {
-              await bridge.writeGuestFile(`/work/assets/${args.id}/${f.relPath}`, f.bytes);
+              const rel = String(f.relPath || "");
+              if (!rel || rel.startsWith("/") || rel.includes("\\") || rel.split("/").some((seg) => seg === "..") || rel.includes("\0")) {
+                throw new Error(`Unsafe asset file path: ${rel}`);
+              }
+              await bridge.writeGuestFile(`/work/assets/${args.id}/${rel}`, f.bytes);
             }
             imported.add(args.id);
           }
