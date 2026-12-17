@@ -6,7 +6,7 @@
     <title>unblender</title>
     <link
       rel="icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23181a20'/%3E%3Ccircle cx='16' cy='16' r='7' fill='none' stroke='%23e87d0d' stroke-width='3.5'/%3E%3Ccircle cx='16' cy='16' r='2.5' fill='%2360a5fa'/%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23181a20'/%3E%3Cpath d='M16 6l9 5v10l-9 5-9-5V11l9-5zm0 2.3L9.5 12 16 15.7 22.5 12 16 8.3zM9 14v5.8l6 3.4v-5.8L9 14zm14 0l-6 3.4v5.8l6-3.4V14z' fill='%23eceef2'/%3E%3C/svg%3E"
     />
   </head>
   <body>
@@ -29,29 +29,40 @@
         <button id="btn-reset" class="btn" hidden>Reset</button>
         <span class="sep">·</span>
         <a class="credit" href="https://unkernel.dev" target="_blank" rel="noopener">powered by unkernel</a>
+        <span class="sep">·</span>
+        <a class="credit" href="/licenses.txt" target="_blank" rel="noopener">Licenses</a>
       </div>
     </div>
 
     <input id="file-input" type="file" accept=".blend,.glb,.gltf" hidden />
 
-    <aside id="agent-popover" class="popover" role="dialog" aria-label="About unblender" hidden>
+    <aside id="agent-popover" class="popover" role="dialog" aria-label="Use with an AI agent" hidden>
       <div class="popover-head">
-        <span class="popover-title">Agent-first app</span>
+        <div class="popover-title-row">
+          <span class="accent-dot"></span>
+          <span class="popover-title">Agent-first app</span>
+          <span class="popover-tag">WebMCP</span>
+        </div>
         <button id="btn-popover-close" class="icon-btn" aria-label="Dismiss">&times;</button>
       </div>
       <p class="popover-body">
-        Built to be driven by AI agents over WebMCP. Connect an agent to create or edit scenes, or click
-        <strong>Sample</strong> or <strong>Open…</strong> to preview a file directly.
+        Built to be driven by AI agents. Paste this prompt into your coding agent, or click <strong>Sample</strong> to try it yourself.
       </p>
-      <div class="popover-prompt">
-        <code id="agent-prompt-text"></code>
-        <button id="btn-copy-prompt" class="btn btn-sm">Copy</button>
-      </div>
+      <pre class="popover-prompt"><code id="agent-prompt-text"></code></pre>
+      <button id="btn-copy-prompt" class="btn-cta">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+        </svg>
+        <span id="copy-label">Copy prompt for your agent</span>
+      </button>
+      <p class="popover-foot">Unofficial demo. Not affiliated with the Blender Foundation.</p>
     </aside>
 
-    <button id="btn-agent-info" class="pill corner-pill" hidden>WebMCP</button>
-
-    <div id="subtitle" hidden></div>
+    <button id="btn-agent-info" class="pill corner-pill" hidden>
+      <span class="accent-dot"></span>
+      <span>Ask an agent</span>
+    </button>
 
     <div id="overlay" class="overlay">
       <div class="overlay-card">

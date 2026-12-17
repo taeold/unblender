@@ -1,0 +1,57 @@
+unblender - Unofficial Blender in Browser Demo
+==============================================
+
+This site is an unofficial experimental demo that runs unmodified headless
+Blender 4.3.0 ARM64 Linux binaries locally inside your browser using
+WebAssembly via unoci and unkernel, paired with a Three.js WebGL2 viewport
+and WebMCP tools.
+
+It is NOT affiliated with, endorsed by, or sponsored by the Blender Foundation.
+"Blender" and the Blender logo are registered trademarks of the Blender
+Foundation. For the official Blender release, visit https://www.blender.org/.
+
+Source code for this demo wrapper (including image/Dockerfile,
+image/blender_daemon.py, and scripts):
+  https://github.com/taeold/unblender
+
+Licensed under GNU GPL v3 or later (see /GPL-3.0.txt).
+
+------------------------------------------------------------------------
+Included Third-Party Software & Corresponding Source
+------------------------------------------------------------------------
+
+1. Blender 4.3.0 (unmodified Alpine Linux 3.21 blender-headless package,
+   non-headless UI assets/docs omitted)
+   License:  GNU GPL-3.0-or-later
+   License text: /GPL-3.0.txt
+   Upstream source: https://download.blender.org/source/blender-4.3.0.tar.xz
+   Alpine package recipe:
+     https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.21-stable/community/blender
+   Omitted files (such as docs, locales, icons, and templates) are listed
+   explicitly in image/Dockerfile in https://github.com/taeold/unblender.
+
+2. unkernel (0.3.0-261208-e33fa0c)
+   License:  MIT AND GPL-2.0-only (includes the Linux kernel)
+   License text: /GPL-2.0.txt
+   Source:   https://github.com/pithings/unkernel
+
+3. Three.js (0.170.0)
+   License:  MIT
+   Source:   https://github.com/mrdoob/three.js
+
+4. NumPy (Alpine Linux 3.21 py3-numpy)
+   License:  BSD-3-Clause
+   Source:   https://github.com/numpy/numpy
+
+5. socat (Alpine Linux 3.21)
+   License:  GNU GPL-2.0-only (with OpenSSL exception)
+   License text: /GPL-2.0.txt
+   Source:   http://www.dest-unreach.org/socat/
+
+6. Alpine Linux 3.21 packages (container rootfs)
+   Corresponding APKBUILD recipes and sources:
+     https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.21-stable
+
+7. Poly Haven 3D models & HDRIs (fetched on demand by the user/agent)
+   License:  CC0 1.0 Universal (Public Domain)
+   Source:   https://polyhaven.com/

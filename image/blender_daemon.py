@@ -27,40 +27,24 @@ def _all_descendants(obj):
         out.extend(_all_descendants(c))
     return out
 
-def _get_custom_shapes():
-    custom_shapes = set()
-    for o in bpy.data.objects:
-        if o.type == 'ARMATURE' and o.pose:
-            for pb in o.pose.bones:
-                if pb.custom_shape:
-                    custom_shapes.add(pb.custom_shape)
-    return custom_shapes
-
-def _visible_meshes(objs, custom_shapes=None):
-    # Filter out hidden / custom-bone-shape helper meshes (e.g. Mixamo glTF Icosphere)
-    if custom_shapes is None:
-        custom_shapes = _get_custom_shapes()
+def _visible_meshes(objs):
     out = []
     for o in objs:
-        if o.type != 'MESH':
-            continue
-        if o in custom_shapes or o.hide_viewport or o.hide_render:
-            continue
-        if o.name.startswith("Icosphere") and o.parent is None:
+        if o.type != 'MESH' or o.hide_viewport or o.hide_render:
             continue
         if len(o.data.vertices) == 0:
             continue
         out.append(o)
     return out
 
-def _world_bbox(objs, depsgraph=None, custom_shapes=None):
+def _world_bbox(objs, depsgraph=None):
     mins = Vector((1e9, 1e9, 1e9))
     maxs = Vector((-1e9, -1e9, -1e9))
     found = False
     if depsgraph is None:
         bpy.context.view_layer.update()
         depsgraph = bpy.context.evaluated_depsgraph_get()
-    for o in _visible_meshes(objs, custom_shapes):
+    for o in _visible_meshes(objs):
         eo = o.evaluated_get(depsgraph)
         for corner in eo.bound_box:
             wc = eo.matrix_world @ Vector(corner)
@@ -98,18 +82,6 @@ class UnblenderHelpers:
         if not new_objs:
             raise RuntimeError(f"glTF import produced 0 objects for {asset_id}")
 
-        # Delete orphan bone-shape Icosphere meshes so they never pollute bounds or GLB export
-        custom_shapes = set()
-        for o in new_objs:
-            if o.type == 'ARMATURE' and o.pose:
-                for pb in o.pose.bones:
-                    if pb.custom_shape:
-                        custom_shapes.add(pb.custom_shape)
-        for cs in list(custom_shapes):
-            if cs in new_objs:
-                new_objs.remove(cs)
-                bpy.data.objects.remove(cs, do_unlink=True)
-
         new_set = set(new_objs)
         roots = [o for o in new_objs if o.parent not in new_set]
 
@@ -136,75 +108,10 @@ class UnblenderHelpers:
         wrapper.location = Vector(location)
         bpy.context.view_layer.update()
         mins2, maxs2 = _world_bbox(new_objs)
-        armatures = [o.name for o in new_objs if o.type == 'ARMATURE']
-        print(f"[ub.import_asset] {wrapper.name} ({asset_id}): size=({maxs2.x-mins2.x:.2f}, {maxs2.y-mins2.y:.2f}, {maxs2.z-mins2.z:.2f})m at {tuple(round(v,2) for v in location)}" + (f" armatures={armatures}" if armatures else ""))
+        print(f"[ub.import_asset] {wrapper.name} ({asset_id}): size=({maxs2.x-mins2.x:.2f}, {maxs2.y-mins2.y:.2f}, {maxs2.z-mins2.z:.2f})m at {tuple(round(v,2) for v in location)}")
         return wrapper
 
-    def find_armature(self, name_or_wrapper):
-        obj = bpy.data.objects.get(name_or_wrapper) if isinstance(name_or_wrapper, str) else name_or_wrapper
-        if not obj:
-            raise ValueError(f"Object not found: {name_or_wrapper}")
-        for d in _all_descendants(obj):
-            if d.type == 'ARMATURE':
-                return d
-        raise ValueError(f"No Armature found under {obj.name}")
-
-    def list_bones(self, name_or_wrapper):
-        return [b.name for b in self.find_armature(name_or_wrapper).pose.bones]
-
-    def clear_animations(self, name_or_wrapper=None):
-        if name_or_wrapper is None:
-            for a in list(bpy.data.actions):
-                bpy.data.actions.remove(a)
-            for o in bpy.data.objects:
-                if o.animation_data:
-                    o.animation_data_clear()
-        else:
-            obj = bpy.data.objects.get(name_or_wrapper) if isinstance(name_or_wrapper, str) else name_or_wrapper
-            for d in _all_descendants(obj):
-                if d.animation_data:
-                    d.animation_data_clear()
-
-    def pose_bone(self, name_or_wrapper, bone_substr, rot_deg=(0,0,0), frame=None):
-        arm = self.find_armature(name_or_wrapper)
-        matches = sorted([pb for pb in arm.pose.bones if bone_substr.lower() in pb.name.lower()], key=lambda b: len(b.name))
-        if not matches:
-            raise ValueError(f"No bone matching '{bone_substr}'. Sample: {[b.name for b in arm.pose.bones][:15]}")
-        pb = matches[0]
-        pb.rotation_mode = 'XYZ'
-        pb.rotation_euler = Euler(tuple(math.radians(a) for a in rot_deg), 'XYZ')
-        if frame is not None:
-            pb.keyframe_insert(data_path="rotation_euler", frame=frame)
-        return pb.name
-
-    def aim_bone(self, name_or_wrapper, bone_substr, world_dir, frame=None):
-        """Aim a bone's local +Y axis along a world-space direction vector (x,y,z)."""
-        arm = self.find_armature(name_or_wrapper)
-        bpy.context.view_layer.update()
-        matches = sorted([pb for pb in arm.pose.bones if bone_substr.lower() in pb.name.lower()], key=lambda b: len(b.name))
-        if not matches:
-            raise ValueError(f"No bone matching '{bone_substr}'")
-        pb = matches[0]
-        target_w = Vector(world_dir).normalized()
-        arm_rot = arm.matrix_world.to_3x3().normalized()
-        bone_rest_w = arm_rot @ pb.bone.matrix_local.to_3x3()
-        if pb.parent:
-            parent_pose_w = arm_rot @ pb.parent.matrix.to_3x3()
-            parent_rest_w = arm_rot @ pb.parent.bone.matrix_local.to_3x3()
-            cur_base_w = parent_pose_w @ parent_rest_w.inverted() @ bone_rest_w
-        else:
-            cur_base_w = bone_rest_w
-        cur_y_w = (cur_base_w @ Vector((0, 1, 0))).normalized()
-        delta_w = cur_y_w.rotation_difference(target_w).to_matrix()
-        local_rot = (cur_base_w.inverted() @ delta_w @ cur_base_w).to_quaternion()
-        pb.rotation_mode = 'QUATERNION'
-        pb.rotation_quaternion = local_rot
-        if frame is not None:
-            pb.keyframe_insert(data_path="rotation_quaternion", frame=frame)
-        bpy.context.view_layer.update()
-        return pb.name
-
-    def add_cut(self, name, location, target, lens_mm=35, start_frame=1, end_frame=48, subtitle=""):
+    def add_cut(self, name, location, target, lens_mm=35, start_frame=1, end_frame=48):
         cam_data = bpy.data.cameras.get(name) or bpy.data.cameras.new(name)
         cam_data.lens = lens_mm
         cam_obj = bpy.data.objects.get(name)
@@ -222,7 +129,6 @@ class UnblenderHelpers:
             "lens_mm": lens_mm,
             "start_frame": int(start_frame),
             "end_frame": int(end_frame),
-            "subtitle": subtitle,
         })
         STATE["cuts"].sort(key=lambda c: c["start_frame"])
         return cam_obj
@@ -276,24 +182,19 @@ def get_scene_summary(include_objects=True):
         return base
     bpy.context.view_layer.update()
     depsgraph = bpy.context.evaluated_depsgraph_get()
-    custom_shapes = _get_custom_shapes()
     top_objs = [o for o in bpy.data.objects if o.parent is None]
     items = []
     total_meshes = 0
     for o in top_objs:
         desc = _all_descendants(o)
-        meshes = _visible_meshes(desc, custom_shapes)
+        meshes = _visible_meshes(desc)
         total_meshes += len(meshes)
-        armatures = [d for d in desc if d.type == 'ARMATURE']
         entry = {"name": o.name, "type": o.type, "location": [round(v, 3) for v in o.location], "mesh_count": len(meshes)}
         if meshes:
-            mn, mx = _world_bbox(meshes, depsgraph, custom_shapes)
+            mn, mx = _world_bbox(meshes, depsgraph)
             entry["bounds_min"] = [round(v, 3) for v in mn]
             entry["bounds_max"] = [round(v, 3) for v in mx]
             entry["size"] = [round(mx[k] - mn[k], 3) for k in range(3)]
-        if armatures:
-            entry["armature"] = armatures[0].name
-            entry["bone_count"] = len(armatures[0].pose.bones)
         items.append(entry)
     base["top_objects"] = items
     base["total_meshes"] = total_meshes
@@ -343,21 +244,12 @@ def export_ubm(out_path="/work/out/scene.ubm"):
 
     bpy.context.view_layer.update()
     deps = bpy.context.evaluated_depsgraph_get()
-    custom_shapes = _get_custom_shapes()
     geom_types = ('MESH', 'CURVE', 'FONT', 'SURFACE', 'META')
 
-    objs = [
-        o for o in bpy.context.scene.objects
-        if o.type in geom_types and o not in custom_shapes and o.visible_get()
-        and not (o.name.startswith("Icosphere") and o.parent is None)
-    ]
+    objs = [o for o in bpy.context.scene.objects if o.type in geom_types and o.visible_get()]
     if not objs:
         # Fallback for asset-library .blend files where collections are hidden from active scene
-        objs = [
-            o for o in bpy.data.objects
-            if o.type in geom_types and o not in custom_shapes and not o.hide_viewport
-            and not (o.name.startswith("Icosphere") and o.parent is None)
-        ]
+        objs = [o for o in bpy.data.objects if o.type in geom_types and not o.hide_viewport]
 
     materials = []
     mat_map = {}
@@ -576,14 +468,12 @@ def save_blend(out_path="/work/out/scene.blend", compress=True):
     sz = os.path.getsize(out_path) if os.path.exists(out_path) else 0
     return round(time.time() - t0, 2), sz
 
-def export_glb(skip_blend_save=True):
+def export_glb():
     t0 = time.time()
     os.makedirs("/work/out", exist_ok=True)
     glb_path = "/work/out/scene.glb"
     if os.path.exists(glb_path):
         os.remove(glb_path)
-    if not skip_blend_save:
-        save_blend("/work/out/scene.blend", compress=True)
     bpy.ops.export_scene.gltf(
         filepath=glb_path,
         export_format='GLB',
@@ -653,8 +543,8 @@ def handle(req):
             return {"ok": False, "error": traceback.format_exc()[-3000:]}
     if op == "export_glb":
         try:
-            exp_s, sz = export_glb(skip_blend_save=True)
-            return {"ok": True, "export_s": exp_s, "glb_bytes": sz, "scene": get_scene_summary()}
+            exp_s, sz = export_glb()
+            return {"ok": True, "export_s": exp_s, "glb_bytes": sz, "scene": get_scene_summary(include_objects=False)}
         except Exception:
             return {"ok": False, "error": traceback.format_exc()[-3000:]}
     if op == "save_blend":
@@ -694,30 +584,14 @@ def handle(req):
                 os.remove(out_blend)
             os.symlink(fp, out_blend)
             exec_s = round(time.time() - t0, 3)
-            if req.get("export", True) is False:
-                return {
-                    "ok": True,
-                    "exec_s": exec_s,
-                    "export_s": 0.0,
-                    "ubm_bytes": 0,
-                    "mesh_count": sum(1 for o in bpy.data.objects if o.type in ('MESH', 'CURVE', 'FONT', 'SURFACE', 'META')),
-                    "verts": sum(len(m.vertices) for m in bpy.data.meshes),
-                }
-            exp_s, sz, nm, tv, tt = export_ubm()
             return {
                 "ok": True,
                 "exec_s": exec_s,
-                "export_s": exp_s,
-                "ubm_bytes": sz,
-                "mesh_count": nm,
-                "verts": tv,
-                "tris": tt,
-                "stdout": "",
-                "error": "",
-                "scene": get_scene_summary(),
+                "mesh_count": sum(1 for o in bpy.data.objects if o.type in ('MESH', 'CURVE', 'FONT', 'SURFACE', 'META')),
+                "verts": sum(len(m.vertices) for m in bpy.data.meshes),
             }
         except Exception:
-            return {"ok": False, "error": traceback.format_exc()[-3000:], "scene": get_scene_summary()}
+            return {"ok": False, "error": traceback.format_exc()[-3000:]}
     if op == "run_bpy":
         if req.get("undo", True):
             _maybe_save_undo()
@@ -744,7 +618,7 @@ def handle(req):
             fmt = req.get("format", "ubm")
             try:
                 if fmt == "glb":
-                    exp_s, glb_bytes = export_glb(skip_blend_save=True)
+                    exp_s, glb_bytes = export_glb()
                 else:
                     exp_s, ubm_bytes, nm, _, _ = export_ubm()
             except Exception:

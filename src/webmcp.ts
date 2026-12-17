@@ -2,6 +2,7 @@ import { fetchAssetFiles, searchAssets } from "./assets";
 import type { SceneMeta, UnblenderViewport } from "./viewport";
 
 export interface UnblenderBridge {
+  waitReady: () => Promise<void>;
   rpc: (payload: Record<string, unknown>) => Promise<any>;
   writeGuestFile: (guestPath: string, bytes: Uint8Array) => Promise<void>;
   readGuestFile: (guestPath: string) => Promise<Uint8Array>;
@@ -14,42 +15,59 @@ export interface UnblenderBridge {
 export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
   const imported = new Set<string>();
 
+  async function applySceneResult(res: any): Promise<void> {
+    if (res.ubm_bytes > 0) {
+      const ubm = await bridge.readGuestFile("/work/out/scene.ubm");
+      await bridge.viewport.loadUbm(ubm, res.scene || {});
+      bridge.onSceneUpdated(res.scene || {}, true);
+    } else if (res.glb_bytes > 0) {
+      const glb = await bridge.readGuestFile("/work/out/scene.glb");
+      await bridge.viewport.loadGlb(glb, res.scene || {});
+      bridge.onSceneUpdated(res.scene || {}, true);
+    } else if (res.scene) {
+      await bridge.viewport.updateMeta(res.scene);
+      bridge.onSceneUpdated(res.scene, bridge.viewport.hasLoadedScene());
+    }
+  }
+
   const tools = [
     {
       name: "inspect",
-      description: "Inspect the current Blender scene graph (objects, world bounds, sizes, cameras, cuts, rigged armatures, and staged assets).",
+      description: "Inspect the current Blender scene graph (objects, world bounds, sizes, cuts, and staged assets).",
       inputSchema: { type: "object", properties: {} },
       execute: async () => {
+        await bridge.waitReady();
         const res = await bridge.rpc({ op: "inspect" });
         return { ...res, imported_assets: [...imported] };
       },
     },
     {
       name: "search_assets",
-      description: "Search 522 Poly Haven CC0 3D models, 1,004 HDRIs, and rigged Mixamo humanoids.",
+      description: "Search Poly Haven CC0 3D models and HDRIs.",
       inputSchema: {
         type: "object",
         properties: {
-          query: { type: "string", description: "Keywords, e.g. 'office desk', 'lamp', 'human', 'room'" },
-          type: { type: "string", enum: ["all", "models", "hdris", "humans"] },
+          query: { type: "string", description: "Keywords, e.g. 'desk', 'lamp', 'mug', 'studio'" },
+          type: { type: "string", enum: ["all", "models", "hdris"] },
           limit: { type: "number" },
         },
         required: ["query"],
       },
-      execute: async (args: { query: string; type?: "all" | "models" | "hdris" | "humans"; limit?: number }) => {
+      execute: async (args: { query: string; type?: "all" | "models" | "hdris"; limit?: number }) => {
         const results = await searchAssets(args.query, args.type || "all", args.limit || 12);
         return { ok: true, count: results.length, results };
       },
     },
     {
       name: "import_asset",
-      description: "Download a Poly Haven 1k PBR model, HDRI, or rigged humanoid directly into /work/assets/<id>/ inside Blender.",
+      description: "Download a Poly Haven 1k PBR model or HDRI into /work/assets/<id>/ inside Blender.",
       inputSchema: {
         type: "object",
         properties: { id: { type: "string" } },
         required: ["id"],
       },
       execute: async (args: { id: string }) => {
+        await bridge.waitReady();
         bridge.setStatus("busy", "Importing…");
         try {
           const asset = await fetchAssetFiles(args.id);
@@ -80,16 +98,17 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
     {
       name: "run_bpy",
       description:
-        "Execute Python bpy code inside the live warm Blender 4.3 daemon (with preloaded bpy, bmesh, np, ub helpers: ub.reset, ub.import_asset, ub.list_bones, ub.clear_animations, ub.pose_bone, ub.aim_bone, ub.add_cut, ub.set_hdri, ub.make_material, ub.add_box). Auto-exports scene.glb and hot-reloads the 60fps WebGL viewport.",
+        "Execute Python bpy code inside the live warm Blender 4.3 daemon (preloaded: bpy, bmesh, np, ub helpers: ub.reset, ub.import_asset, ub.add_cut, ub.set_hdri, ub.make_material, ub.add_box). Streams a fast binary mesh preview to the WebGL viewport automatically.",
       inputSchema: {
         type: "object",
         properties: {
           code: { type: "string", description: "Python bpy script to execute" },
-          export: { type: "boolean", description: "Re-export .glb and refresh viewport (default true; set false for camera/cut-only tweaks)" },
+          export: { type: "boolean", description: "Refresh mesh preview (default true; set false for camera/cut/HDRI-only tweaks)" },
         },
         required: ["code"],
       },
       execute: async (args: { code: string; export?: boolean }) => {
+        await bridge.waitReady();
         bridge.setStatus("busy", "Updating…");
         try {
           const res = await bridge.rpc({ op: "run_bpy", code: args.code, export: args.export !== false });
@@ -98,18 +117,7 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
             bridge.setStatus("err", "Couldn't update scene.");
             return res;
           }
-          if (res.ubm_bytes > 0) {
-            const ubm = await bridge.readGuestFile("/work/out/scene.ubm");
-            await bridge.viewport.loadUbm(ubm, res.scene || {});
-            bridge.onSceneUpdated(res.scene || {}, true);
-          } else if (res.glb_bytes > 0) {
-            const glb = await bridge.readGuestFile("/work/out/scene.glb");
-            await bridge.viewport.loadGlb(glb, res.scene || {});
-            bridge.onSceneUpdated(res.scene || {}, true);
-          } else if (res.scene) {
-            await bridge.viewport.updateMeta(res.scene);
-            bridge.onSceneUpdated(res.scene, bridge.viewport.hasLoadedScene());
-          }
+          await applySceneResult(res);
           console.log("[unblender] run_bpy:", { exec_s: res.exec_s, export_s: res.export_s, ubm_bytes: res.ubm_bytes });
           bridge.setStatus("ready", bridge.getIdleLabel());
           return res;
@@ -122,7 +130,7 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
     },
     {
       name: "snapshot_view",
-      description: "Capture an instant WebGL2 PBR screenshot of the live 3D viewport from any named cut or preset angle.",
+      description: "Move the viewport camera to a named cut or preset angle and capture a PNG screenshot.",
       inputSchema: {
         type: "object",
         properties: {
@@ -142,23 +150,16 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
       description: "Undo the previous run_bpy call and reload the previous scene.",
       inputSchema: { type: "object", properties: {} },
       execute: async () => {
+        await bridge.waitReady();
         const res = await bridge.rpc({ op: "undo" });
-        if (res.ok && res.ubm_bytes > 0) {
-          const ubm = await bridge.readGuestFile("/work/out/scene.ubm");
-          await bridge.viewport.loadUbm(ubm, res.scene || {});
-          bridge.onSceneUpdated(res.scene || {}, true);
-        } else if (res.ok && res.glb_bytes > 0) {
-          const glb = await bridge.readGuestFile("/work/out/scene.glb");
-          await bridge.viewport.loadGlb(glb, res.scene || {});
-          bridge.onSceneUpdated(res.scene || {}, true);
-        }
+        if (res.ok) await applySceneResult(res);
         return res;
       },
     },
   ];
 
-  // Register silently on Chrome WebMCP (document.modelContext) if present
-  const mc = (navigator as any).modelContext || (document as any).modelContext;
+  // Register on Chrome's WebMCP API (document.modelContext; fallback to navigator.modelContext)
+  const mc = (document as any).modelContext ?? (navigator as any).modelContext;
   if (mc && typeof mc.registerTool === "function") {
     for (const t of tools) {
       try {
@@ -167,7 +168,11 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
           description: t.description,
           inputSchema: t.inputSchema,
           execute: async (input: any) => {
-            const out = await t.execute(input || {});
+            const out: any = await t.execute(input || {});
+            if (t.name === "snapshot_view" && typeof out?.dataUrl === "string") {
+              const base64 = out.dataUrl.replace(/^data:image\/png;base64,/, "");
+              return { content: [{ type: "image", data: base64, mimeType: "image/png" }] };
+            }
             return { content: [{ type: "text", text: JSON.stringify(out) }] };
           },
         });
@@ -175,9 +180,10 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
         console.warn("[webmcp] registerTool failed:", t.name, e);
       }
     }
+    console.log(`[webmcp] registered ${tools.length} tools on modelContext`);
   }
 
-  // Also expose cleanly on window.__unblender for local testing & benchmarking
+  // Expose cleanly on window.__unblender for automated testing
   const api: Record<string, (args?: any) => Promise<any>> = {};
   for (const t of tools) api[t.name] = (a) => t.execute(a || {});
   (window as any).__unblender = api;

@@ -12,7 +12,6 @@ export interface CutMeta {
   lens_mm: number;
   start_frame: number;
   end_frame: number;
-  subtitle?: string;
 }
 
 export interface SceneMeta {
@@ -41,11 +40,9 @@ export class UnblenderViewport {
   private playing = false;
   private currentFrame = 1;
   private activeCut: string | null = null;
-  private subtitleEl: HTMLElement;
   private lastNow = performance.now();
 
-  constructor(canvas: HTMLCanvasElement, subtitleEl: HTMLElement) {
-    this.subtitleEl = subtitleEl;
+  constructor(canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
@@ -387,7 +384,6 @@ export class UnblenderViewport {
       this.setView({ cut: target.name, frame: target.start_frame });
     } else {
       this.activeCut = null;
-      this.subtitleEl.hidden = true;
       this.renderer.render(this.scene, this.camera);
     }
   }
@@ -401,7 +397,6 @@ export class UnblenderViewport {
     this.meta = {};
     this.playing = false;
     this.activeCut = null;
-    this.subtitleEl.hidden = true;
     this.scene.environment = this.defaultEnv;
     this.scene.background = new THREE.Color(0x23262d);
     this.loadedHdriId = null;
@@ -439,12 +434,6 @@ export class UnblenderViewport {
     this.camera.position.copy(this.bl2three(c.location));
     this.controls.target.copy(this.bl2three(c.target));
     this.controls.update();
-    if (c.subtitle) {
-      this.subtitleEl.textContent = c.subtitle;
-      this.subtitleEl.hidden = false;
-    } else {
-      this.subtitleEl.hidden = true;
-    }
   }
 
   setView(opts: {
@@ -467,7 +456,6 @@ export class UnblenderViewport {
       this.camera.position.copy(this.bl2three(opts.cam_pos));
       this.controls.target.copy(this.bl2three(opts.cam_target));
       this.controls.update();
-      this.subtitleEl.hidden = true;
     } else if (opts.cut) {
       const c = cuts.find((x) => x.name === opts.cut) || cuts[Number(opts.cut) - 1];
       if (c) {
@@ -476,7 +464,6 @@ export class UnblenderViewport {
       }
     } else {
       this.activeCut = null;
-      this.subtitleEl.hidden = true;
       const box = new THREE.Box3();
       if (this.rootGroup) box.setFromObject(this.rootGroup);
       else box.setFromObject(this.starterCube);

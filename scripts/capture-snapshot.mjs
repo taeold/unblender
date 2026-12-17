@@ -96,7 +96,7 @@ ub.add_box("WarmCube", (1, 1, 1), (0, 0, 0.5), material=m)
     }) + "\n",
 });
 console.log(
-  `[${sec()}] Warm-up glTF build+export took ${((Date.now() - tWarm) / 1000).toFixed(2)}s: ${warmRes.stdout.slice(0, 220)}`
+  `[${sec()}] Warm-up build+preview took ${((Date.now() - tWarm) / 1000).toFixed(2)}s: ${warmRes.stdout.slice(0, 220)}`
 );
 
 // Reset to clean empty scene, remove temp files, and drop clean EROFS page cache to shrink snapshot
@@ -121,13 +121,14 @@ const disks = snap.disks;
 const raw = encodeSnapshot(snap);
 console.log(`[${sec()}] Snapshot encoded in ${Date.now() - tSnap}ms! raw=${(raw.length / 1048576).toFixed(1)} MiB`);
 
-// Compress to .zst (primary) and .gz (fallback) sequentially to keep host RAM low
+// Compress to .zst (primary) and .gz (fallback) into .tmp files, then rename atomically
+const zstTmp = `${SNAP_ZST}.tmp`;
+const gzTmp = `${SNAP_GZ}.tmp`;
 console.log(`[${sec()}] Compressing zstd -12 -> ${SNAP_ZST}...`);
 await new Promise((resolve, reject) => {
-  const z = spawn("zstd", ["-12", "-T0", "-f", "-q", "-o", SNAP_ZST], { stdio: ["pipe", "inherit", "inherit"] });
+  const z = spawn("zstd", ["-12", "-T0", "-f", "-q", "-o", zstTmp], { stdio: ["pipe", "inherit", "inherit"] });
   z.on("error", reject);
   z.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`zstd exit ${code}`))));
-  // Write in 16 MiB chunks so we respect backpressure
   let off = 0;
   const CHUNK = 16 * 1024 * 1024;
   function pump() {
@@ -145,16 +146,17 @@ await new Promise((resolve, reject) => {
 });
 
 console.log(`[${sec()}] Compressing gzip -6 -> ${SNAP_GZ}...`);
-const gz = zlib.gzipSync(raw, { level: 6 });
-fs.writeFileSync(SNAP_GZ, gz);
+fs.writeFileSync(gzTmp, zlib.gzipSync(raw, { level: 6 }));
 
-const zstSize = fs.statSync(SNAP_ZST).size;
-const gzSize = fs.statSync(SNAP_GZ).size;
+const zstSize = fs.statSync(zstTmp).size;
+const gzSize = fs.statSync(gzTmp).size;
+const snapKey = `${MEM_MIB}-${String(digest || etag || "v1").replace(/[^a-z0-9]/gi, "").slice(-12)}`;
 const meta = {
   distroBase: DISTRO_BASE,
   bootUrl,
   digest,
   etag,
+  snapKey,
   totalBytes,
   memoryMiB: MEM_MIB,
   zram: ZRAM,
@@ -165,7 +167,11 @@ const meta = {
   disks,
   capturedAt: new Date().toISOString(),
 };
+fs.renameSync(zstTmp, SNAP_ZST);
+fs.renameSync(gzTmp, SNAP_GZ);
 fs.writeFileSync(META_OUT, JSON.stringify(meta, null, 2) + "\n");
+const pinnedOut = new URL("../src/snapshot.json", import.meta.url).pathname;
+fs.writeFileSync(pinnedOut, JSON.stringify({ bootUrl, etag, snapKey, memoryMiB: MEM_MIB }, null, 2) + "\n");
 console.log(
-  `[${sec()}] DONE! raw=${(raw.length / 1048576).toFixed(1)} MiB, zst=${(zstSize / 1048576).toFixed(1)} MiB, gz=${(gzSize / 1048576).toFixed(1)} MiB`
+  `[${sec()}] DONE! snapKey=${snapKey} raw=${(raw.length / 1048576).toFixed(1)} MiB, zst=${(zstSize / 1048576).toFixed(1)} MiB, gz=${(gzSize / 1048576).toFixed(1)} MiB`
 );
