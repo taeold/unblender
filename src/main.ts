@@ -33,7 +33,7 @@ const errorLog = document.getElementById("error-log") as HTMLPreElement;
 const viewport = new UnblenderViewport(canvas, subtitleEl);
 let vm: KernelHandle | null = null;
 let cachedSnapRaw: Uint8Array | null = null;
-let cachedDistro: { bootUrl: string; totalBytes: number; etag: string } | null = null;
+let cachedDistro: { bootUrl: string; totalBytes: number; etag: string; digest: string } | null = null;
 let hasScene = false;
 let activeMemMiB = SNAP_MEM_MIB;
 let activeBootMode: "snapshot" | "cold-fallback" = "snapshot";
@@ -267,7 +267,7 @@ const webmcp = registerUnblenderWebMcp({
   setStatus,
 });
 
-async function resolveDistro(): Promise<{ bootUrl: string; totalBytes: number; etag: string }> {
+async function resolveDistro(): Promise<{ bootUrl: string; totalBytes: number; etag: string; digest: string }> {
   if (cachedDistro) return cachedDistro;
   const head = await fetch(DISTRO_BASE, { method: "HEAD" });
   if (!head.ok) {
@@ -279,20 +279,21 @@ async function resolveDistro(): Promise<{ bootUrl: string; totalBytes: number; e
   const bootUrl = /^sha256:[a-f0-9]{64}$/.test(digest)
     ? DISTRO_BASE.replace(/:[^/]+$/, `@${digest}`)
     : DISTRO_BASE;
-  cachedDistro = { bootUrl, totalBytes, etag };
+  cachedDistro = { bootUrl, totalBytes, etag, digest };
   return cachedDistro;
 }
 
-async function fetchSnapshotRaw(): Promise<{
+async function fetchSnapshotRaw(cacheKey?: string, forceReload = false): Promise<{
   raw: Uint8Array;
   wireBytes: number;
   encoding: string;
   fetchMs: number;
 }> {
   const t0 = performance.now();
-  if (cachedSnapRaw) return { raw: cachedSnapRaw, wireBytes: 0, encoding: "cached", fetchMs: 0 };
+  if (cachedSnapRaw && !forceReload) return { raw: cachedSnapRaw, wireBytes: 0, encoding: "cached", fetchMs: 0 };
+  const url = cacheKey && !SNAP_URL.includes("?") ? `${SNAP_URL}?v=${encodeURIComponent(cacheKey)}` : SNAP_URL;
   // Native browser Content-Encoding (zstd preferred, gzip fallback) in C++
-  const res = await fetch(SNAP_URL);
+  const res = await fetch(url, forceReload ? { cache: "reload" } : undefined);
   if (!res.ok) throw new Error(`Snapshot HTTP ${res.status}`);
   const buf = await res.arrayBuffer();
   cachedSnapRaw = new Uint8Array(buf);
@@ -304,18 +305,38 @@ async function fetchSnapshotRaw(): Promise<{
   };
 }
 
-async function bootColdFallback(bootUrl: string, preferredMiB: number, tTotal0: number): Promise<void> {
+function isMobileDevice(): boolean {
+  return (
+    typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches ||
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent ?? "")
+  );
+}
+
+function isMemoryError(err: unknown): boolean {
+  const name = (err as any)?.name || "";
+  const msg = String((err as any)?.message || err || "");
+  return name === "RangeError" || /out of memory|cannot allocate|array buffer allocation|memory|wasm/i.test(msg);
+}
+
+async function bootColdFallback(
+  bootUrl: string,
+  preferredMiB: number,
+  reason: string,
+  lowMem: boolean,
+  tTotal0: number
+): Promise<void> {
   activeBootMode = "cold-fallback";
   cachedSnapRaw = null;
-  overlayText.textContent = "Starting Blender (low-memory mode)…";
+  const label = lowMem ? `low-memory mode (${reason})` : `cold boot (${reason})`;
+  overlayText.textContent = `Starting Blender - ${label}…`;
   setProgress("indeterminate");
 
-  const startMiB = Math.max(512, Math.min(preferredMiB, 1024));
+  const startMiB = Math.max(512, Math.min(preferredMiB, 2048));
   let reportedMiB = startMiB;
   vm = await createKernel({
     distro: { kind: "http", url: bootUrl },
     memoryMiB: startMiB,
-    memoryFallbackMiB: [1024, 768, 512, 384].filter((m) => m < startMiB),
+    memoryFallbackMiB: [1536, 1024, 768, 512, 384].filter((m) => m < startMiB),
     cpus: 1,
     zram: true,
     worker: true,
@@ -331,11 +352,13 @@ async function bootColdFallback(bootUrl: string, preferredMiB: number, tTotal0: 
   });
   const totalMs = Math.round(performance.now() - tTotal0);
   overlay.classList.add("hidden");
-  setStatus("ready", `Blender ${ver} · ${reportedMiB} MiB · ${(totalMs / 1000).toFixed(1)}s`);
+  setStatus("ready", `Blender ${ver} · ${reportedMiB} MiB · ${(totalMs / 1000).toFixed(1)}s`, reason);
   setControls(true);
 
   const metrics = {
     mode: "cold-fallback",
+    fallbackReason: reason,
+    lowMem,
     distro: bootUrl,
     memoryMiB: reportedMiB,
     zram: true,
@@ -365,31 +388,38 @@ async function boot() {
 
   try {
     const autoMem = autoMemoryMiB();
-    const canTrySnap = autoMem.mib >= SNAP_MEM_MIB;
+    const mobile = isMobileDevice();
+    const devMem = (navigator as any).deviceMemory as number | undefined;
+    // Only skip the 2 GiB snapshot up front on mobile or <=2 GB devices.
+    // Some desktop browsers clamp navigator.deviceMemory to 4 GB for privacy; on desktop,
+    // attempt the 2 GiB snapshot and let a real RangeError/allocation failure trigger fallback.
+    const skipSnapUpFront = mobile || (typeof devMem === "number" && devMem <= 2);
 
-    if (!canTrySnap) {
-      console.log("[unblender] Low-memory device detected, using cold fallback:", autoMem);
-      const distro = await resolveDistro();
-      await bootColdFallback(distro.bootUrl, autoMem.mib, tTotal0);
+    const distro = await resolveDistro();
+    if (skipSnapUpFront) {
+      const reason = mobile ? "mobile device" : `device reports ${devMem} GB`;
+      console.log("[unblender] Skipping 2 GiB snapshot up front:", { autoMem, mobile, devMem });
+      await bootColdFallback(distro.bootUrl, Math.max(autoMem.mib, 512), reason, true, tTotal0);
       return;
     }
 
-    const [distro, snapData] = await Promise.all([resolveDistro(), fetchSnapshotRaw()]);
-    overlayText.textContent = "Restoring…";
-    setProgress("indeterminate");
+    const snapKey = `${SNAP_MEM_MIB}-${(distro.digest || distro.etag || "v1").replace(/[^a-z0-9]/gi, "").slice(-12)}`;
 
-    try {
+    const tryRestore = async (forceReload: boolean) => {
+      const snapData = await fetchSnapshotRaw(snapKey, forceReload);
+      overlayText.textContent = "Restoring…";
+      setProgress("indeterminate");
+
       const tDec0 = performance.now();
       const snapRaw = snapData.raw;
       const snap = decodeSnapshot(snapRaw);
       cachedSnapRaw = null; // Free encoded snapshot buffer immediately (~300-350 MiB)
       const decodeMs = Math.round(performance.now() - tDec0);
 
-      // Verify EROFS ETag matches the snapshot; otherwise fall back cleanly to cold boot
       const savedStamp = snap.disks?.[0]?.stamp || "";
       const savedEtag = savedStamp.match(/"[^"]+"$/)?.[0] || "";
       if (savedEtag && distro.etag && savedEtag !== distro.etag) {
-        throw new Error(`Snapshot ETag mismatch (${savedEtag} vs ${distro.etag})`);
+        throw new Error(`stale snapshot (ETag mismatch)`);
       }
 
       const tRes0 = performance.now();
@@ -401,6 +431,24 @@ async function boot() {
         restore: snap,
       });
       const restoreMs = Math.round(performance.now() - tRes0);
+      return { snapData, decodeMs, restoreMs };
+    };
+
+    try {
+      let restored;
+      try {
+        restored = await tryRestore(false);
+      } catch (firstErr: any) {
+        if (!isMemoryError(firstErr)) {
+          console.warn("[unblender] Snapshot restore failed, retrying with fresh fetch:", firstErr);
+          overlayText.textContent = "Refreshing snapshot…";
+          restored = await tryRestore(true);
+        } else {
+          throw firstErr;
+        }
+      }
+
+      const { snapData, decodeMs, restoreMs } = restored;
       const totalMs = Math.round(performance.now() - tTotal0);
       activeMemMiB = SNAP_MEM_MIB;
       activeBootMode = "snapshot";
@@ -437,8 +485,10 @@ async function boot() {
           console.warn("[unblender] bg ping failed:", err);
         });
     } catch (snapErr: any) {
-      console.warn("[unblender] Snapshot restore failed, falling back to low-memory cold boot:", snapErr);
-      await bootColdFallback(distro.bootUrl, 1024, tTotal0);
+      const memErr = isMemoryError(snapErr);
+      const reason = String(snapErr?.message || snapErr || "snapshot error").slice(0, 80);
+      console.warn("[unblender] Snapshot restore failed, falling back to cold boot:", { memErr, reason, snapErr });
+      await bootColdFallback(distro.bootUrl, memErr ? 1024 : SNAP_MEM_MIB, reason, memErr, tTotal0);
     }
   } catch (err: any) {
     console.error("[unblender] boot failed:", err);

@@ -37,17 +37,25 @@ function serveLargeAssetsPlugin(): Plugin {
       }
       const stat = fs.statSync(fp);
       const total = stat.size;
+      const etag = `"${path.basename(fp)}-${total}-${Math.floor(stat.mtimeMs)}"`;
       res.setHeader("Accept-Ranges", "bytes");
-      res.setHeader("ETag", `"${path.basename(fp)}-${total}"`);
+      res.setHeader("ETag", etag);
       res.setHeader("Content-Type", "application/octet-stream");
       if (encoding) {
         res.setHeader("Content-Encoding", encoding);
         res.setHeader("Vary", "Accept-Encoding");
       }
-      res.setHeader("Cache-Control", "public, max-age=3600");
+      // Revalidate via ETag (or cache-busted ?v= query) so users never load a stale warm snapshot
+      res.setHeader("Cache-Control", req.url?.includes("?v=") ? "public, max-age=31536000, immutable" : "no-cache");
       res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
       res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
       res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+
+      if (req.headers["if-none-match"] === etag) {
+        res.statusCode = 304;
+        res.end();
+        return;
+      }
 
       if (req.method === "HEAD") {
         res.setHeader("Content-Length", String(total));
