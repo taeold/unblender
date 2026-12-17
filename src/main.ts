@@ -28,7 +28,7 @@ const btnPlay = document.getElementById("btn-play") as HTMLButtonElement;
 const btnRender = document.getElementById("btn-render") as HTMLButtonElement;
 const renderModal = document.getElementById("render-modal") as HTMLElement;
 const renderName = document.getElementById("render-name") as HTMLElement;
-const renderImg = document.getElementById("render-img") as HTMLImageElement;
+const renderStage = document.getElementById("render-stage") as HTMLElement;
 const btnRenderDl = document.getElementById("btn-render-dl") as HTMLAnchorElement;
 const btnRenderClose = document.getElementById("btn-render-close") as HTMLButtonElement;
 const btnSample = document.getElementById("btn-sample") as HTMLButtonElement;
@@ -468,7 +468,7 @@ btnReset.addEventListener("click", async () => {
     viewport.resetToStarter();
     btnRender.hidden = true;
     renderModal.hidden = true;
-    renderImg.removeAttribute("src");
+    renderStage.replaceChildren();
     updateCutsUi({}, false, "Ready");
     setStatus("ready", "Ready");
   } catch (err) {
@@ -500,7 +500,11 @@ const webmcp = registerUnblenderWebMcp({
     const ext = mimeType === "image/jpeg" ? ".jpg" : mimeType === "image/webp" ? ".webp" : ".png";
     const filename = /\.(png|jpe?g|webp)$/i.test(base) ? base.replace(/\.(png|jpe?g|webp)$/i, ext) : `${base}${ext}`;
     renderName.textContent = filename;
-    renderImg.src = dataUrl;
+    const img = document.createElement("img");
+    img.className = "render-img";
+    img.alt = filename;
+    img.src = dataUrl;
+    renderStage.replaceChildren(img);
     btnRenderDl.href = dataUrl;
     btnRenderDl.download = filename;
     btnRender.hidden = false;
