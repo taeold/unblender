@@ -1,6 +1,6 @@
 {
-  "bootUrl": "https://unoci.dev/v0/ghcr.io/taeold/unblender@sha256:735817e37dff174a0d9e10e872f8743c37326feeb60a3f565a3d57beefa9f630",
-  "etag": "\"lz464k-735817e37dff174a0d9e10e872f8743c37326feeb60a3f565a3d57beefa9f630\"",
-  "snapKey": "2048-57beefa9f630",
+  "bootUrl": "https://unoci.dev/v0/ghcr.io/taeold/unblender@sha256:c8700d6a830cd7be88ad3934eb546aa8e67317afd691b3f24afc188d352381e6",
+  "etag": "\"lz464k-c8700d6a830cd7be88ad3934eb546aa8e67317afd691b3f24afc188d352381e6\"",
+  "snapKey": "2048-188d352381e6",
   "memoryMiB": 2048
 }
