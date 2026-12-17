@@ -293,6 +293,19 @@ class UnblenderHelpers:
         bmesh.ops.scale(bm, vec=Vector(size), verts=bm.verts)
         if bevel > 0:
             bmesh.ops.bevel(bm, geom=list(bm.edges), offset=bevel, segments=2, affect='EDGES', clamp_overlap=True)
+        bm.normal_update()
+        uv_lay = bm.loops.layers.uv.verify()
+        hx, hy, hz = float(size[0]) * 0.5, float(size[1]) * 0.5, float(size[2]) * 0.5
+        for f in bm.faces:
+            nx, ny, nz = abs(f.normal.x), abs(f.normal.y), abs(f.normal.z)
+            for lp in f.loops:
+                co = lp.vert.co
+                if nz >= nx and nz >= ny:
+                    lp[uv_lay].uv = (co.x + hx, co.y + hy)
+                elif nx >= ny:
+                    lp[uv_lay].uv = (co.y + hy, co.z + hz)
+                else:
+                    lp[uv_lay].uv = (co.x + hx, co.z + hz)
         bm.to_mesh(mesh)
         bm.free()
         for p in mesh.polygons: p.use_smooth = True

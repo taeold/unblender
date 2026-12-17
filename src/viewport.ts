@@ -101,8 +101,8 @@ export class UnblenderViewport {
     key.shadow.camera.right = 4;
     key.shadow.camera.top = 4;
     key.shadow.camera.bottom = -4;
-    key.shadow.bias = -0.0004;
-    key.shadow.normalBias = 0.015;
+    key.shadow.bias = -0.0002;
+    key.shadow.normalBias = 0.005;
     this.scene.add(key);
     this.scene.add(key.target);
     this.defaultKey = key;
@@ -244,8 +244,8 @@ export class UnblenderViewport {
           shadowsLeft--;
           sun.castShadow = true;
           sun.shadow.mapSize.set(2048, 2048);
-          sun.shadow.bias = -0.0004;
-          sun.shadow.normalBias = 0.015;
+          sun.shadow.bias = -0.0002;
+          sun.shadow.normalBias = 0.005;
         }
         this.fitDirShadow(sun, sphere.center, sphere.radius, dir.clone().negate());
       } else if (lm.type === "POINT") {
@@ -257,8 +257,8 @@ export class UnblenderViewport {
           pt.shadow.mapSize.set(1024, 1024);
           pt.shadow.camera.near = 0.05;
           pt.shadow.camera.far = Math.max(16, sphere.radius * 5);
-          pt.shadow.bias = -0.0005;
-          pt.shadow.normalBias = 0.02;
+          pt.shadow.bias = -0.0002;
+          pt.shadow.normalBias = 0.005;
         }
         this.sceneLights.add(pt);
       } else {
@@ -277,8 +277,8 @@ export class UnblenderViewport {
           spot.shadow.mapSize.set(1024, 1024);
           spot.shadow.camera.near = 0.05;
           spot.shadow.camera.far = Math.max(16, sphere.radius * 5);
-          spot.shadow.bias = -0.0004;
-          spot.shadow.normalBias = 0.02;
+          spot.shadow.bias = -0.00015;
+          spot.shadow.normalBias = 0.004;
         }
       }
     }
@@ -402,8 +402,8 @@ export class UnblenderViewport {
         roughnessMap: bindTex(md.rt, uvs),
         metalnessMap: bindTex(md.mt, uvs),
         normalMap: normMap,
-        normalScale: normMap ? new THREE.Vector2(ns, ns) : undefined,
       });
+      if (normMap) mat.normalScale.set(ns, ns);
       if (md.es > 0) {
         mat.emissive.setRGB(md.e[0], md.e[1], md.e[2], THREE.LinearSRGBColorSpace);
         mat.emissiveIntensity = md.es;
@@ -439,7 +439,13 @@ export class UnblenderViewport {
         const idx = new Uint32Array(ab, dataBase + dm.io, dm.nt * 3);
         geo.setIndex(new THREE.BufferAttribute(idx, 1));
       }
-      if (dm.flat && geo.index) {
+      const needsFallbackUv =
+        dm.uo === undefined &&
+        dm.ms.some((mi) => {
+          const md = hdr.materials[mi];
+          return md.t >= 0 || (md.rt ?? -1) >= 0 || (md.mt ?? -1) >= 0 || (md.nt ?? -1) >= 0;
+        });
+      if ((dm.flat || needsFallbackUv) && geo.index) {
         const nonIdx = geo.toNonIndexed();
         geo.dispose();
         geo = nonIdx;
@@ -449,6 +455,33 @@ export class UnblenderViewport {
         for (const [start, count, matSlot] of dm.g) geo.addGroup(start, count, matSlot);
       }
       geo.computeVertexNormals();
+      if (needsFallbackUv) {
+        const pAttr = geo.getAttribute("position") as THREE.BufferAttribute;
+        const nAttr = geo.getAttribute("normal") as THREE.BufferAttribute;
+        const sx = Math.hypot(dm.mw[0], dm.mw[4], dm.mw[8]) || 1;
+        const sy = Math.hypot(dm.mw[1], dm.mw[5], dm.mw[9]) || 1;
+        const sz = Math.hypot(dm.mw[2], dm.mw[6], dm.mw[10]) || 1;
+        const uvArr = new Float32Array(pAttr.count * 2);
+        for (let i = 0; i < pAttr.count; i++) {
+          const x = pAttr.getX(i) * sx;
+          const y = pAttr.getY(i) * sy;
+          const z = pAttr.getZ(i) * sz;
+          const nx = Math.abs(nAttr.getX(i));
+          const ny = Math.abs(nAttr.getY(i));
+          const nz = Math.abs(nAttr.getZ(i));
+          if (nz >= nx && nz >= ny) {
+            uvArr[i * 2] = x;
+            uvArr[i * 2 + 1] = y;
+          } else if (nx >= ny) {
+            uvArr[i * 2] = y;
+            uvArr[i * 2 + 1] = z;
+          } else {
+            uvArr[i * 2] = x;
+            uvArr[i * 2 + 1] = z;
+          }
+        }
+        geo.setAttribute("uv", new THREE.BufferAttribute(uvArr, 2));
+      }
 
       tmpM.set(
         dm.mw[0], dm.mw[1], dm.mw[2], dm.mw[3],

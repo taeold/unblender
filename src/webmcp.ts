@@ -41,18 +41,18 @@ export interface UnblenderBridge {
 export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
   const imported = new Set<string>();
 
-  async function applySceneResult(res: any): Promise<void> {
+  async function applySceneResult(res: any, label?: string): Promise<void> {
     if (res.ubm_bytes > 0) {
       const ubm = await bridge.readGuestFile("/work/out/scene.ubm");
       await bridge.viewport.loadUbm(ubm, res.scene || {});
-      bridge.onSceneUpdated(res.scene || {}, true);
+      bridge.onSceneUpdated(res.scene || {}, true, label);
     } else if (res.glb_bytes > 0) {
       const glb = await bridge.readGuestFile("/work/out/scene.glb");
       await bridge.viewport.loadGlb(glb, res.scene || {});
-      bridge.onSceneUpdated(res.scene || {}, true);
+      bridge.onSceneUpdated(res.scene || {}, true, label);
     } else if (res.scene) {
       await bridge.viewport.updateMeta(res.scene);
-      bridge.onSceneUpdated(res.scene, bridge.viewport.hasLoadedScene());
+      bridge.onSceneUpdated(res.scene, bridge.viewport.hasLoadedScene(), label);
     }
   }
 
@@ -148,7 +148,8 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
             bridge.setStatus("err", "Couldn't update scene.");
             return res;
           }
-          await applySceneResult(res);
+          const nextLabel = /\bub\.reset\s*\(/.test(args.code) || bridge.getIdleLabel() === "Sample" ? "Scene" : undefined;
+          await applySceneResult(res, nextLabel);
           console.log("[unblender] run_bpy:", { exec_s: res.exec_s, export_s: res.export_s, ubm_bytes: res.ubm_bytes });
           bridge.setStatus("ready", bridge.getIdleLabel());
           return res;
