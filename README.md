@@ -2,6 +2,8 @@
 
 Run headless Blender 4.3 (`bpy`) in your browser via [unoci](https://unoci.dev) and [unkernel](https://github.com/pithings/unkernel), with a Three.js WebGL2 viewport and [WebMCP](https://github.com/webmachinelearning/webmcp) support.
 
+Live demo: [unblender.unoci.dev](https://unblender.unoci.dev)
+
 > Not affiliated with, endorsed by, or sponsored by the Blender Foundation. For the official Blender release, visit https://www.blender.org/.
 
 ## WebMCP
