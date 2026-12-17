@@ -99,8 +99,8 @@ html, body {
 
 .popover-title-row {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  align-items: baseline;
+  gap: 7px;
 }
 
 .popover-title {
