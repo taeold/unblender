@@ -265,6 +265,62 @@ html, body {
   .corner-credit { font-size: 11px; padding: 4px 8px; }
 }
 
+.btn-link {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+.render-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: rgba(12, 14, 18, 0.82);
+  backdrop-filter: blur(10px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+.render-card {
+  max-width: min(1080px, 94vw);
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: rgba(24, 26, 32, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+}
+.render-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.render-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #eceef2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.render-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.render-img {
+  display: block;
+  max-width: 100%;
+  max-height: calc(90vh - 70px);
+  object-fit: contain;
+  border-radius: 7px;
+  background: #0f1115;
+}
+
 .overlay {
   position: fixed; inset: 0;
   background: rgba(24, 26, 32, 0.82);

@@ -1,19 +1,20 @@
 export interface AssetSearchResult {
   id: string;
   name: string;
-  type: "model" | "hdri";
+  type: "model" | "texture" | "hdri";
   tags: string[];
   dims_m?: number[];
 }
 
 export interface DownloadedAsset {
   id: string;
-  type: "model" | "hdri";
+  type: "model" | "texture" | "hdri";
   files: Array<{ relPath: string; bytes: Uint8Array }>;
   hdriBlobUrl?: string;
 }
 
 let modelsCache: Record<string, any> | null = null;
+let texturesCache: Record<string, any> | null = null;
 let hdrisCache: Record<string, any> | null = null;
 const downloadedCache = new Map<string, DownloadedAsset>();
 
@@ -22,6 +23,13 @@ async function getModels(): Promise<Record<string, any>> {
     modelsCache = await fetch("https://api.polyhaven.com/assets?t=models", { mode: "cors" }).then((r) => r.json());
   }
   return modelsCache!;
+}
+
+async function getTextures(): Promise<Record<string, any>> {
+  if (!texturesCache) {
+    texturesCache = await fetch("https://api.polyhaven.com/assets?t=textures", { mode: "cors" }).then((r) => r.json());
+  }
+  return texturesCache!;
 }
 
 async function getHdris(): Promise<Record<string, any>> {
@@ -55,7 +63,7 @@ function toDimsMeters(dims: unknown): number[] | undefined {
 
 export async function searchAssets(
   query: string,
-  type: "all" | "models" | "hdris" = "all",
+  type: "all" | "models" | "textures" | "hdris" = "all",
   limit = 12
 ): Promise<AssetSearchResult[]> {
   const words = tokenize(query);
@@ -81,8 +89,13 @@ export async function searchAssets(
   };
 
   const wantModels = type === "all" || type === "models";
+  const wantTextures = type === "all" || type === "textures";
   const wantHdris = type === "all" || type === "hdris";
-  const [models, hdris] = await Promise.all([wantModels ? getModels() : null, wantHdris ? getHdris() : null]);
+  const [models, textures, hdris] = await Promise.all([
+    wantModels ? getModels() : null,
+    wantTextures ? getTextures() : null,
+    wantHdris ? getHdris() : null,
+  ]);
 
   if (models) {
     for (const [id, v] of Object.entries(models)) {
@@ -99,6 +112,12 @@ export async function searchAssets(
       }
     }
   }
+  if (textures) {
+    for (const [id, v] of Object.entries(textures)) {
+      const sc = scoreItem(id, v.name || id, v.tags, v.categories);
+      if (sc > 0) scored.push({ score: sc, id, name: v.name || id, type: "texture", tags: (v.tags || []).slice(0, 6) });
+    }
+  }
   if (hdris) {
     for (const [id, v] of Object.entries(hdris)) {
       const sc = scoreItem(id, v.name || id, v.tags, v.categories);
@@ -113,10 +132,11 @@ export async function fetchAssetFiles(assetId: string): Promise<DownloadedAsset>
   const cached = downloadedCache.get(assetId);
   if (cached) return cached;
 
-  const [models, hdris] = await Promise.all([getModels(), getHdris()]);
+  const [models, textures, hdris] = await Promise.all([getModels(), getTextures(), getHdris()]);
   const isModel = Boolean(models[assetId]);
+  const isTexture = Boolean(textures[assetId]);
   const isHdri = Boolean(hdris[assetId]);
-  if (!isModel && !isHdri) {
+  if (!isModel && !isTexture && !isHdri) {
     throw new Error(`Asset '${assetId}' not found. Call search_assets first.`);
   }
   const filesJson = await fetch(`https://api.polyhaven.com/files/${assetId}`, { mode: "cors" }).then((r) => r.json());
@@ -128,12 +148,50 @@ export async function fetchAssetFiles(assetId: string): Promise<DownloadedAsset>
     if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${entry.url}`);
     const bytes = new Uint8Array(await resp.arrayBuffer());
     const blobUrl = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+    // Also stage the .hdr into the guest so Cycles renders share the exact same HDRI world lighting.
     const out: DownloadedAsset = {
       id: assetId,
       type: "hdri",
-      files: [],
+      files: [{ relPath: `${assetId}.hdr`, bytes }],
       hdriBlobUrl: blobUrl,
     };
+    downloadedCache.set(assetId, out);
+    return out;
+  }
+
+  if (isTexture) {
+    const pickMap = (keys: string[]) => {
+      for (const k of keys) {
+        const resObj = filesJson[k]?.["1k"] || filesJson[k]?.["2k"];
+        if (!resObj) continue;
+        if (resObj.jpg?.url) return { ext: "jpg", url: resObj.jpg.url as string };
+        if (resObj.png?.url) return { ext: "png", url: resObj.png.url as string };
+      }
+      return null;
+    };
+    const list: Array<{ relPath: string; url: string }> = [];
+    const diff = pickMap(["Diffuse", "col", "Col", "albedo"]);
+    if (diff) list.push({ relPath: `diffuse.${diff.ext}`, url: diff.url });
+    const norm = pickMap(["nor_gl", "Normal"]);
+    if (norm) list.push({ relPath: `normal.${norm.ext}`, url: norm.url });
+    const arm = pickMap(["arm", "ARM"]);
+    if (arm) {
+      list.push({ relPath: `arm.${arm.ext}`, url: arm.url });
+    } else {
+      const rough = pickMap(["Rough", "rough", "Roughness"]);
+      if (rough) list.push({ relPath: `rough.${rough.ext}`, url: rough.url });
+      const metal = pickMap(["Metal", "metal", "Metallic"]);
+      if (metal) list.push({ relPath: `metal.${metal.ext}`, url: metal.url });
+    }
+    if (list.length === 0) throw new Error(`No 1k/2k PBR maps available for texture ${assetId}`);
+    const files = await Promise.all(
+      list.map(async ({ relPath, url }) => {
+        const resp = await fetch(url, { mode: "cors" });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
+        return { relPath, bytes: new Uint8Array(await resp.arrayBuffer()) };
+      })
+    );
+    const out: DownloadedAsset = { id: assetId, type: "texture", files };
     downloadedCache.set(assetId, out);
     return out;
   }

@@ -64,7 +64,7 @@ class UnblenderHelpers:
         STATE["cuts"] = []
         STATE["hdri"] = None
 
-    def import_asset(self, asset_id, name=None, location=(0,0,0), rotation_deg=(0,0,0), target_height=None, scale=1.0):
+    def import_asset(self, asset_id, name=None, location=(0,0,0), rotation_deg=(0,0,0), target_height=None, target_width=None, target_depth=None, max_dim=None, scale=1.0):
         asset_dir = f"/work/assets/{asset_id}"
         if not os.path.isdir(asset_dir):
             raise FileNotFoundError(f"Asset '{asset_id}' not staged. Call import_asset tool first.")
@@ -91,8 +91,21 @@ class UnblenderHelpers:
             r.parent = wrapper
 
         mins, maxs = _world_bbox(new_objs)
+        w = max(1e-4, maxs.x - mins.x)
+        d = max(1e-4, maxs.y - mins.y)
         h = max(1e-4, maxs.z - mins.z)
-        s = (target_height / h) if target_height else scale
+        if target_height is not None:
+            s = float(target_height) / h
+        elif target_width is not None:
+            s = float(target_width) / w
+        elif target_depth is not None:
+            s = float(target_depth) / d
+        else:
+            s = float(scale)
+        if max_dim is not None:
+            clamp = float(max_dim) / max(w, d, h)
+            has_target = target_height is not None or target_width is not None or target_depth is not None
+            s = min(s, clamp) if has_target else clamp
         wrapper.scale = (s, s, s)
         bpy.context.view_layer.update()
 
@@ -110,6 +123,86 @@ class UnblenderHelpers:
         mins2, maxs2 = _world_bbox(new_objs)
         print(f"[ub.import_asset] {wrapper.name} ({asset_id}): size=({maxs2.x-mins2.x:.2f}, {maxs2.y-mins2.y:.2f}, {maxs2.z-mins2.z:.2f})m at {tuple(round(v,2) for v in location)}")
         return wrapper
+
+    def import_texture(self, asset_id, name=None, scale=(1,1), rough_scale=1.0, normal_strength=1.0, color_tint=None):
+        asset_dir = f"/work/assets/{asset_id}"
+        if not os.path.isdir(asset_dir):
+            raise FileNotFoundError(f"Texture '{asset_id}' not staged. Call import_asset tool first.")
+        files = {os.path.splitext(fn)[0].lower(): os.path.join(asset_dir, fn) for fn in sorted(os.listdir(asset_dir))}
+        if not any(k in files for k in ("diffuse", "arm", "rough", "normal", "metal")):
+            raise FileNotFoundError(f"No PBR texture maps found in {asset_dir}")
+
+        mat_name = name or f"{asset_id}_mat"
+        m = bpy.data.materials.get(mat_name) or bpy.data.materials.new(mat_name)
+        m.use_nodes = True
+        nt = m.node_tree
+        nt.nodes.clear()
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+        nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+        mp = nt.nodes.new("ShaderNodeMapping")
+        sx, sy = (float(scale[0]), float(scale[1])) if isinstance(scale, (tuple, list)) else (float(scale), float(scale))
+        mp.inputs["Scale"].default_value = (sx, sy, 1.0)
+        nt.links.new(tc.outputs["UV"], mp.inputs["Vector"])
+
+        def load_tex(fp, srgb=False):
+            img = bpy.data.images.load(fp, check_existing=True)
+            img.colorspace_settings.name = "sRGB" if srgb else "Non-Color"
+            tn = nt.nodes.new("ShaderNodeTexImage")
+            tn.image = img
+            nt.links.new(mp.outputs["Vector"], tn.inputs["Vector"])
+            return tn
+
+        if "diffuse" in files:
+            dt = load_tex(files["diffuse"], srgb=True)
+            if color_tint is not None:
+                mix = nt.nodes.new("ShaderNodeMix")
+                mix.data_type = "RGBA"
+                mix.blend_type = "MULTIPLY"
+                mix.inputs[0].default_value = 1.0
+                rgba_in = [s for s in mix.inputs if s.type == "RGBA"]
+                rgba_out = [s for s in mix.outputs if s.type == "RGBA"][0]
+                rgba_in[1].default_value = (*color_tint[:3], 1.0)
+                nt.links.new(dt.outputs["Color"], rgba_in[0])
+                nt.links.new(rgba_out, bsdf.inputs["Base Color"])
+            else:
+                nt.links.new(dt.outputs["Color"], bsdf.inputs["Base Color"])
+        elif color_tint is not None:
+            bsdf.inputs["Base Color"].default_value = (*color_tint[:3], 1.0)
+
+        def wire_rough(sock):
+            if abs(float(rough_scale) - 1.0) > 1e-3:
+                mul = nt.nodes.new("ShaderNodeMath")
+                mul.operation = "MULTIPLY"
+                mul.use_clamp = True
+                mul.inputs[1].default_value = float(rough_scale)
+                nt.links.new(sock, mul.inputs[0])
+                nt.links.new(mul.outputs["Value"], bsdf.inputs["Roughness"])
+            else:
+                nt.links.new(sock, bsdf.inputs["Roughness"])
+
+        if "arm" in files:
+            at = load_tex(files["arm"], srgb=False)
+            sep = nt.nodes.new("ShaderNodeSeparateColor")
+            nt.links.new(at.outputs["Color"], sep.inputs["Color"])
+            wire_rough(sep.outputs["Green"])
+            nt.links.new(sep.outputs["Blue"], bsdf.inputs["Metallic"])
+        else:
+            if "rough" in files:
+                wire_rough(load_tex(files["rough"], srgb=False).outputs["Color"])
+            if "metal" in files:
+                nt.links.new(load_tex(files["metal"], srgb=False).outputs["Color"], bsdf.inputs["Metallic"])
+
+        if "normal" in files:
+            ntex = load_tex(files["normal"], srgb=False)
+            nmap = nt.nodes.new("ShaderNodeNormalMap")
+            nmap.inputs["Strength"].default_value = float(normal_strength)
+            nt.links.new(ntex.outputs["Color"], nmap.inputs["Color"])
+            nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
+
+        return m
 
     def add_cut(self, name, location, target, lens_mm=35, start_frame=1, end_frame=48):
         cam_data = bpy.data.cameras.get(name) or bpy.data.cameras.new(name)
@@ -135,16 +228,59 @@ class UnblenderHelpers:
 
     def set_hdri(self, asset_id, exposure=1.0, bg_blur=0.04):
         STATE["hdri"] = {"id": asset_id, "exposure": float(exposure), "bg_blur": float(bg_blur)}
+        hdr_path = f"/work/assets/{asset_id}/{asset_id}.hdr"
+        if os.path.isfile(hdr_path):
+            world = bpy.context.scene.world or bpy.data.worlds.new("World")
+            bpy.context.scene.world = world
+            world.use_nodes = True
+            nt = world.node_tree
+            nt.nodes.clear()
+            out = nt.nodes.new("ShaderNodeOutputWorld")
+            bg = nt.nodes.new("ShaderNodeBackground")
+            bg.inputs["Strength"].default_value = float(exposure)
+            env = nt.nodes.new("ShaderNodeTexEnvironment")
+            env.image = bpy.data.images.load(hdr_path, check_existing=True)
+            nt.links.new(env.outputs["Color"], bg.inputs["Color"])
+            nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
 
-    def make_material(self, name, color=(0.8,0.8,0.8), rough=0.45, metal=0.0, emit_col=None, emit_str=0.0):
+    def add_light(self, name, type="POINT", location=(0,0,2), target=None, color=(1,1,1), energy=50.0, spot_deg=45.0, spot_blend=0.3, size=0.25):
+        ltype = str(type).upper()
+        if ltype not in ("POINT", "SPOT", "SUN", "AREA"):
+            raise ValueError(f"Unsupported light type '{type}' (use POINT, SPOT, SUN, AREA)")
+        ldata = bpy.data.lights.get(name) or bpy.data.lights.new(name, type=ltype)
+        ldata.type = ltype
+        ldata.color = tuple(float(c) for c in color[:3])
+        ldata.energy = float(energy)
+        if ltype == "SPOT":
+            ldata.spot_size = math.radians(float(spot_deg))
+            ldata.spot_blend = max(0.0, min(1.0, float(spot_blend)))
+            ldata.shadow_soft_size = float(size)
+        elif ltype == "AREA":
+            ldata.size = float(size)
+        elif ltype == "POINT":
+            ldata.shadow_soft_size = float(size)
+        lobj = bpy.data.objects.get(name)
+        if not lobj:
+            lobj = bpy.data.objects.new(name, ldata)
+            bpy.context.collection.objects.link(lobj)
+        else:
+            lobj.data = ldata
+        lobj.location = Vector(location)
+        if target is not None:
+            lobj.rotation_euler = (Vector(target) - Vector(location)).to_track_quat('-Z', 'Y').to_euler()
+        return lobj
+
+    def make_material(self, name, color=(0.8,0.8,0.8), rough=0.45, metal=0.0, emit_col=None, emit_str=0.0, roughness=None, metallic=None):
+        r_val = float(roughness if roughness is not None else rough)
+        m_val = float(metallic if metallic is not None else metal)
         m = bpy.data.materials.get(name) or bpy.data.materials.new(name)
         m.use_nodes = True
         bsdf = m.node_tree.nodes.get("Principled BSDF")
-        bsdf.inputs["Base Color"].default_value = (*color, 1.0)
-        bsdf.inputs["Roughness"].default_value = rough
-        bsdf.inputs["Metallic"].default_value = metal
+        bsdf.inputs["Base Color"].default_value = (*color[:3], 1.0)
+        bsdf.inputs["Roughness"].default_value = r_val
+        bsdf.inputs["Metallic"].default_value = m_val
         if emit_col is not None and emit_str > 0:
-            bsdf.inputs["Emission Color"].default_value = (*emit_col, 1.0)
+            bsdf.inputs["Emission Color"].default_value = (*emit_col[:3], 1.0)
             bsdf.inputs["Emission Strength"].default_value = emit_str
         return m
 
@@ -153,7 +289,7 @@ class UnblenderHelpers:
         obj = bpy.data.objects.new(name, mesh)
         bpy.context.collection.objects.link(obj)
         bm = bmesh.new()
-        bmesh.ops.create_cube(bm, size=1.0)
+        bmesh.ops.create_cube(bm, size=1.0, calc_uvs=True)
         bmesh.ops.scale(bm, vec=Vector(size), verts=bm.verts)
         if bevel > 0:
             bmesh.ops.bevel(bm, geom=list(bm.edges), offset=bevel, segments=2, affect='EDGES', clamp_overlap=True)
@@ -169,12 +305,45 @@ class UnblenderHelpers:
 ub = UnblenderHelpers()
 ub.reset()
 
+def _collect_lights():
+    out = []
+    for o in bpy.context.scene.objects:
+        if o.type != 'LIGHT' or o.hide_viewport or not o.data:
+            continue
+        ld = o.data
+        if ld.type not in ('POINT', 'SPOT', 'SUN', 'AREA'):
+            continue
+        mw = o.matrix_world
+        pos = mw.translation
+        d = (mw.to_3x3() @ Vector((0.0, 0.0, -1.0)))
+        if d.length > 1e-6:
+            d.normalize()
+        else:
+            d = Vector((0.0, 0.0, -1.0))
+        entry = {
+            "name": o.name,
+            "type": ld.type,
+            "color": [round(float(c), 4) for c in ld.color[:3]],
+            "energy": round(float(ld.energy), 4),
+            "pos": [round(float(v), 4) for v in pos],
+            "dir": [round(float(v), 4) for v in d],
+            "shadow": bool(getattr(ld, "use_shadow", True)),
+        }
+        if ld.type == 'SPOT':
+            entry["spot_size"] = round(float(ld.spot_size), 4)
+            entry["spot_blend"] = round(float(ld.spot_blend), 4)
+        elif ld.type == 'AREA':
+            entry["size"] = round(float(ld.size), 4)
+        out.append(entry)
+    return out
+
 def get_scene_summary(include_objects=True):
     base = {
         "total_meshes": sum(1 for o in bpy.data.objects if o.type in ('MESH', 'CURVE', 'FONT', 'SURFACE', 'META') and not o.hide_viewport),
         "has_animations": len(bpy.data.actions) > 0,
         "cuts": STATE["cuts"],
         "hdri": STATE["hdri"],
+        "lights": _collect_lights(),
         "frame_range": [bpy.context.scene.frame_start, bpy.context.scene.frame_end],
         "fps": bpy.context.scene.render.fps,
     }
@@ -189,6 +358,8 @@ def get_scene_summary(include_objects=True):
         desc = _all_descendants(o)
         meshes = _visible_meshes(desc)
         total_meshes += len(meshes)
+        if o.type == 'EMPTY' and len(meshes) == 0:
+            continue
         entry = {"name": o.name, "type": o.type, "location": [round(v, 3) for v in o.location], "mesh_count": len(meshes)}
         if meshes:
             mn, mx = _world_bbox(meshes, depsgraph)
@@ -219,21 +390,36 @@ def _extract_image_bytes(img):
         pass
     return None, None
 
-def _find_base_color_image(mat):
-    if not mat or not mat.use_nodes or not mat.node_tree:
+def _trace_tex_node(sock, depth=0):
+    if not sock or not sock.is_linked or depth > 4:
         return None
-    for n in mat.node_tree.nodes:
-        if n.type == 'BSDF_PRINCIPLED':
-            inp = n.inputs.get("Base Color")
+    src = sock.links[0].from_node
+    if src.type == 'TEX_IMAGE' and src.image:
+        return src
+    if src.type in ('NORMAL_MAP', 'BUMP', 'SEPARATE_COLOR', 'SEPRGB', 'MAP_RANGE'):
+        for name in ("Color", "Height", "Value"):
+            inp = src.inputs.get(name)
             if inp and inp.is_linked:
-                src = inp.links[0].from_node
-                if src.type == 'TEX_IMAGE' and src.image:
-                    return src.image
-                if src.type in ('MIX', 'MIX_RGB'):
-                    for si in src.inputs:
-                        if si.is_linked and si.links[0].from_node.type == 'TEX_IMAGE' and si.links[0].from_node.image:
-                            return si.links[0].from_node.image
+                found = _trace_tex_node(inp, depth + 1)
+                if found:
+                    return found
+    if src.type in ('MIX', 'MIX_RGB', 'MATH'):
+        for si in src.inputs:
+            if si.is_linked:
+                found = _trace_tex_node(si, depth + 1)
+                if found:
+                    return found
     return None
+
+def _trace_uv_scale(tex_node):
+    if not tex_node:
+        return [1.0, 1.0]
+    vec = tex_node.inputs.get("Vector")
+    if vec and vec.is_linked and vec.links[0].from_node.type == 'MAPPING':
+        sc = vec.links[0].from_node.inputs.get("Scale")
+        if sc:
+            return [round(float(sc.default_value[0]), 4), round(float(sc.default_value[1]), 4)]
+    return [1.0, 1.0]
 
 def export_ubm(out_path="/work/out/scene.ubm"):
     """Fast binary mesh preview (UBM1) using C-backed NumPy foreach_get (~40x faster than io_scene_gltf2)."""
@@ -272,10 +458,10 @@ def export_ubm(out_path="/work/out/scene.ubm"):
             offset += p
         return off
 
-    def intern_tex(img):
+    def intern_tex(img, srgb=True):
         if img is None:
             return -1
-        key = img.name
+        key = (img.name, bool(srgb))
         if key in tex_map:
             return tex_map[key]
         raw, mime = _extract_image_bytes(img)
@@ -284,7 +470,7 @@ def export_ubm(out_path="/work/out/scene.ubm"):
             return -1
         idx = len(textures)
         off = push_bytes(raw)
-        textures.append({"mime": mime, "off": off, "len": len(raw)})
+        textures.append({"mime": mime, "off": off, "len": len(raw), "srgb": bool(srgb)})
         tex_map[key] = idx
         return idx
 
@@ -299,6 +485,11 @@ def export_ubm(out_path="/work/out/scene.ubm"):
         emissive = [0.0, 0.0, 0.0]
         em_str = 0.0
         tex_idx = -1
+        rough_idx = -1
+        metal_idx = -1
+        norm_idx = -1
+        norm_scale = 1.0
+        uv_scale = [1.0, 1.0]
         if mat:
             dc = getattr(mat, "diffuse_color", None)
             if dc and len(dc) >= 3:
@@ -310,15 +501,50 @@ def export_ubm(out_path="/work/out/scene.ubm"):
                         bc = n.inputs.get("Base Color")
                         if bc:
                             color = [float(bc.default_value[0]), float(bc.default_value[1]), float(bc.default_value[2])]
+                            bc_tn = _trace_tex_node(bc)
+                            if bc_tn:
+                                tex_idx = intern_tex(bc_tn.image, srgb=True)
+                                if tex_idx >= 0:
+                                    color = [1.0, 1.0, 1.0]
+                                    if bc.is_linked and bc.links[0].from_node.type == 'MIX' and bc.links[0].from_node.blend_type == 'MULTIPLY':
+                                        rgba_b = [s for s in bc.links[0].from_node.inputs if s.type == 'RGBA' and s.name == 'B']
+                                        if rgba_b and not rgba_b[0].is_linked:
+                                            color = [float(rgba_b[0].default_value[0]), float(rgba_b[0].default_value[1]), float(rgba_b[0].default_value[2])]
+                                    uv_scale = _trace_uv_scale(bc_tn)
                         al = n.inputs.get("Alpha")
                         if al and not al.is_linked:
                             alpha = float(al.default_value)
                         rg = n.inputs.get("Roughness")
-                        if rg and not rg.is_linked:
-                            rough = float(rg.default_value)
+                        if rg:
+                            rg_tn = _trace_tex_node(rg) if rg.is_linked else None
+                            if rg_tn:
+                                rough_idx = intern_tex(rg_tn.image, srgb=False)
+                                rough = 1.0
+                                if rg.links[0].from_node.type == 'MATH' and rg.links[0].from_node.operation == 'MULTIPLY':
+                                    rough = float(rg.links[0].from_node.inputs[1].default_value)
+                                if uv_scale == [1.0, 1.0]:
+                                    uv_scale = _trace_uv_scale(rg_tn)
+                            elif not rg.is_linked:
+                                rough = float(rg.default_value)
                         mt = n.inputs.get("Metallic")
-                        if mt and not mt.is_linked:
-                            metal = float(mt.default_value)
+                        if mt:
+                            mt_tn = _trace_tex_node(mt) if mt.is_linked else None
+                            if mt_tn:
+                                metal_idx = intern_tex(mt_tn.image, srgb=False)
+                                metal = 1.0
+                            elif not mt.is_linked:
+                                metal = float(mt.default_value)
+                        nm = n.inputs.get("Normal")
+                        if nm and nm.is_linked and nm.links[0].from_node.type == 'NORMAL_MAP':
+                            nm_node = nm.links[0].from_node
+                            nm_tn = _trace_tex_node(nm)
+                            if nm_tn:
+                                norm_idx = intern_tex(nm_tn.image, srgb=False)
+                                st = nm_node.inputs.get("Strength")
+                                if st and not st.is_linked:
+                                    norm_scale = float(st.default_value)
+                                if uv_scale == [1.0, 1.0]:
+                                    uv_scale = _trace_uv_scale(nm_tn)
                         em = n.inputs.get("Emission Color") or n.inputs.get("Emission")
                         if em:
                             emissive = [float(em.default_value[0]), float(em.default_value[1]), float(em.default_value[2])]
@@ -326,11 +552,8 @@ def export_ubm(out_path="/work/out/scene.ubm"):
                         if es and not es.is_linked:
                             em_str = float(es.default_value)
                         break
-            tex_idx = intern_tex(_find_base_color_image(mat))
-            if tex_idx >= 0:
-                color = [1.0, 1.0, 1.0]
         idx = len(materials)
-        materials.append({
+        md = {
             "c": [round(x, 4) for x in color],
             "a": round(alpha, 3),
             "r": round(rough, 3),
@@ -338,7 +561,16 @@ def export_ubm(out_path="/work/out/scene.ubm"):
             "e": [round(x, 4) for x in emissive],
             "es": round(em_str, 3),
             "t": tex_idx,
-        })
+        }
+        if rough_idx >= 0: md["rt"] = rough_idx
+        if metal_idx >= 0: md["mt"] = metal_idx
+        if norm_idx >= 0:
+            md["nt"] = norm_idx
+            if abs(norm_scale - 1.0) > 1e-3:
+                md["ns"] = round(norm_scale, 3)
+        if uv_scale != [1.0, 1.0]:
+            md["uvs"] = uv_scale
+        materials.append(md)
         mat_map[key] = idx
         return idx
 
@@ -363,7 +595,13 @@ def export_ubm(out_path="/work/out/scene.ubm"):
                 continue
 
             slot_mats = [intern_mat(m) for m in me.materials] if len(me.materials) > 0 else [intern_mat(None)]
-            has_tex = any(materials[mi]["t"] >= 0 for mi in slot_mats)
+            has_tex = any(
+                materials[mi]["t"] >= 0
+                or materials[mi].get("rt", -1) >= 0
+                or materials[mi].get("mt", -1) >= 0
+                or materials[mi].get("nt", -1) >= 0
+                for mi in slot_mats
+            )
             uv_layer = me.uv_layers.active if (has_tex and len(me.uv_layers) > 0) else None
 
             pos = np.empty(nv * 3, dtype=np.float32)

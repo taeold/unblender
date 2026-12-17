@@ -33,6 +33,7 @@ export interface UnblenderBridge {
   onSceneUpdated: (meta: SceneMeta, hasScene: boolean, label?: string) => void;
   onViewChanged: (activeCut: string | null) => void;
   onAgentActivity: () => void;
+  onImageRead: (img: { path: string; dataUrl: string; mimeType: string }) => void;
   setStatus: (state: "ready" | "busy" | "err", text: string) => void;
   getIdleLabel: () => string;
 }
@@ -68,17 +69,18 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
     },
     {
       name: "search_assets",
-      description: "Search Poly Haven CC0 3D models and HDRIs. Returns count: 0 when nothing matches; model dimensions are in meters (dims_m).",
+      description:
+        "Search Poly Haven CC0 3D models, PBR textures/materials (876+), and HDRIs. Returns count: 0 when nothing matches; model dimensions are in meters (dims_m).",
       inputSchema: {
         type: "object",
         properties: {
-          query: { type: "string", description: "Keywords, e.g. 'desk', 'lamp', 'mug', 'studio'" },
-          type: { type: "string", enum: ["all", "models", "hdris"] },
+          query: { type: "string", description: "Keywords, e.g. 'desk', 'lamp', 'oak', 'fabric', 'studio'" },
+          type: { type: "string", enum: ["all", "models", "textures", "hdris"] },
           limit: { type: "number" },
         },
         required: ["query"],
       },
-      execute: async (args: { query: string; type?: "all" | "models" | "hdris"; limit?: number }) => {
+      execute: async (args: { query: string; type?: "all" | "models" | "textures" | "hdris"; limit?: number }) => {
         const results = await searchAssets(args.query, args.type || "all", args.limit || 12);
         return { ok: true, count: results.length, results };
       },
@@ -86,7 +88,7 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
     {
       name: "import_asset",
       description:
-        "Stage a Poly Haven 1k PBR model or HDRI into Blender (required BEFORE calling ub.import_asset(id) or ub.set_hdri(id) inside run_bpy).",
+        "Stage a Poly Haven 1k PBR model, texture (material), or HDRI into Blender (required BEFORE calling ub.import_asset(id), ub.import_texture(id), or ub.set_hdri(id) inside run_bpy).",
       inputSchema: {
         type: "object",
         properties: { id: { type: "string" } },
@@ -104,15 +106,18 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
             imported.add(args.id);
           }
           bridge.setStatus("ready", bridge.getIdleLabel());
+          const usage =
+            asset.type === "hdri"
+              ? `ub.set_hdri("${asset.id}", exposure=1.0)`
+              : asset.type === "texture"
+                ? `mat = ub.import_texture("${asset.id}", scale=(1,1))`
+                : `ub.import_asset("${asset.id}", location=(0,0,0))`;
           return {
             ok: true,
             id: asset.id,
             type: asset.type,
             files: asset.files.map((f) => f.relPath),
-            usage:
-              asset.type === "hdri"
-                ? `ub.set_hdri("${asset.id}", exposure=1.0)`
-                : `ub.import_asset("${asset.id}", location=(0,0,0))`,
+            usage,
           };
         } catch (err) {
           console.error("[unblender] import_asset failed:", args.id, err);
@@ -124,12 +129,12 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
     {
       name: "run_bpy",
       description:
-        "Execute Python in full Blender 4.3 bpy inside WASM (1 CPU, 2 GiB RAM + 1 GiB zram): supports Geometry Nodes, bmesh, modifiers, bevels, Principled BSDF PBR, rigging, keyframes, and glTF/OBJ import. Preloaded: bpy, bmesh, np, ub. Viewport preview (snapshot_view) is instant WebGL2 reading Principled BSDF scalar/texture inputs and HDRI (not arbitrary shader node graphs or bpy.data.lights). No EEVEE/GPU inside the guest; Cycles CPU (bpy.ops.render.render(write_still=True)) works for low-res/low-sample final stills - save to /work/out/*.png with export: false and retrieve via read_image (stdout is capped at 4,000 chars). Two-step assets: call import_asset(id) first, then ub.import_asset(...) or ub.set_hdri(...). Helpers (meters): ub.reset(), ub.import_asset(asset_id, name=None, location=(0,0,0), rotation_deg=(0,0,0), target_height=None, scale=1.0), ub.add_cut(name, location, target, lens_mm=35, start_frame=1, end_frame=48), ub.set_hdri(asset_id, exposure=1.0, bg_blur=0.04), ub.make_material(name, color=(0.8,0.8,0.8), rough=0.45, metal=0.0, emit_col=None, emit_str=0.0), ub.add_box(name, size, location, rotation_deg=(0,0,0), bevel=0.005, material=None).",
+        "Execute Python in full Blender 4.3 bpy inside WASM (1 CPU, 2 GiB RAM + 1 GiB zram): supports Geometry Nodes, bmesh, modifiers, bevels, Principled BSDF PBR, rigging, keyframes, and glTF/OBJ import. Preloaded: bpy, bmesh, np, ub. Viewport preview (snapshot_view) is instant WebGL2 with Principled BSDF PBR maps (base color, roughness, metallic, normal, UV tiling), HDRI, and live bpy.data.lights (POINT/SPOT/SUN/AREA with shadows; adding any scene light replaces the default key rig). Arbitrary procedural shader node graphs only render in Cycles, not the viewport. No EEVEE/GPU inside the guest; Cycles CPU (bpy.ops.render.render(write_still=True)) works for low-res/low-sample final stills (ub.set_hdri also wires the Blender world shader) - save to /work/out/*.png with export: false and retrieve via read_image (stdout is capped at 4,000 chars). Two-step assets: call import_asset(id) first, then ub.import_asset(...), ub.import_texture(...), or ub.set_hdri(...). Helpers (meters): ub.reset(), ub.import_asset(asset_id, name=None, location=(0,0,0), rotation_deg=(0,0,0), target_height=None, target_width=None, target_depth=None, max_dim=None, scale=1.0), ub.import_texture(asset_id, name=None, scale=(1,1), rough_scale=1.0, normal_strength=1.0, color_tint=None), ub.add_light(name, type='POINT', location=(0,0,2), target=None, color=(1,1,1), energy=50.0, spot_deg=45.0, spot_blend=0.3, size=0.25), ub.add_cut(name, location, target, lens_mm=35, start_frame=1, end_frame=48), ub.set_hdri(asset_id, exposure=1.0, bg_blur=0.04), ub.make_material(name, color=(0.8,0.8,0.8), rough=0.45, metal=0.0, emit_col=None, emit_str=0.0, roughness=None, metallic=None), ub.add_box(name, size, location, rotation_deg=(0,0,0), bevel=0.005, material=None).",
       inputSchema: {
         type: "object",
         properties: {
           code: { type: "string", description: "Python bpy script to execute" },
-          export: { type: "boolean", description: "Refresh viewport mesh preview (default true; set false for camera/cut/HDRI tweaks or Cycles renders)" },
+          export: { type: "boolean", description: "Refresh viewport mesh preview (default true; set false for camera/cut/HDRI/light tweaks or Cycles renders)" },
         },
         required: ["code"],
       },
@@ -200,6 +205,7 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
         if (!mime) throw new Error(`Unsupported image format (expected PNG, JPEG, or WebP): ${p}`);
         const maxW = args.max_width && args.max_width > 0 ? Math.round(args.max_width) : 1280;
         const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mime });
+        let out: { ok: true; path: string; mimeType: string; width?: number; height?: number; dataUrl: string };
         if (typeof createImageBitmap === "function") {
           const bmp = await createImageBitmap(blob);
           try {
@@ -212,15 +218,21 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
               const ctx = tmp.getContext("2d");
               if (ctx) {
                 ctx.drawImage(bmp, 0, 0, tmp.width, tmp.height);
-                return { ok: true, path: p, mimeType: "image/jpeg", width: tmp.width, height: tmp.height, dataUrl: tmp.toDataURL("image/jpeg", 0.88) };
+                out = { ok: true, path: p, mimeType: "image/jpeg", width: tmp.width, height: tmp.height, dataUrl: tmp.toDataURL("image/jpeg", 0.88) };
+              } else {
+                out = { ok: true, path: p, mimeType: mime, width, height, dataUrl: bytesToDataUrl(bytes, mime) };
               }
+            } else {
+              out = { ok: true, path: p, mimeType: mime, width, height, dataUrl: bytesToDataUrl(bytes, mime) };
             }
-            return { ok: true, path: p, mimeType: mime, width, height, dataUrl: bytesToDataUrl(bytes, mime) };
           } finally {
             bmp.close();
           }
+        } else {
+          out = { ok: true, path: p, mimeType: mime, dataUrl: bytesToDataUrl(bytes, mime) };
         }
-        return { ok: true, path: p, mimeType: mime, dataUrl: bytesToDataUrl(bytes, mime) };
+        bridge.onImageRead({ path: p, dataUrl: out.dataUrl, mimeType: out.mimeType });
+        return out;
       },
     },
     {

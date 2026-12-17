@@ -24,6 +24,7 @@
         <span class="muted" id="status-text">Loading…</span>
         <select id="cut-select" class="select" hidden></select>
         <button id="btn-play" class="btn" hidden>Play</button>
+        <button id="btn-render" class="btn" hidden>Render</button>
       </div>
       <div class="pill">
         <button id="btn-sample" class="btn" disabled>Sample</button>
@@ -76,6 +77,19 @@
       <a class="credit" href="https://unkernel.dev" target="_blank" rel="noopener">powered by unkernel</a>
       <span class="sep">·</span>
       <a class="credit" href="/licenses.txt" target="_blank" rel="noopener">Licenses</a>
+    </div>
+
+    <div id="render-modal" class="render-modal" role="dialog" aria-label="Latest render" hidden>
+      <div class="render-card">
+        <div class="render-head">
+          <span id="render-name" class="render-name">render.png</span>
+          <div class="render-actions">
+            <a id="btn-render-dl" class="btn btn-link" download="render.png">Download</a>
+            <button id="btn-render-close" class="icon-btn" aria-label="Close">&times;</button>
+          </div>
+        </div>
+        <img id="render-img" class="render-img" alt="Rendered output" />
+      </div>
     </div>
 
     <div id="overlay" class="overlay">

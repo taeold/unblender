@@ -9,6 +9,7 @@ const ZRAM = true;
 const DATA_DIR = new URL("../data/", import.meta.url).pathname;
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const SNAP_ZST = `${DATA_DIR}blender-warm.snap.zst`;
+const SNAP_BR = `${DATA_DIR}blender-warm.snap.br`;
 const SNAP_GZ = `${DATA_DIR}blender-warm.snap.gz`;
 const META_OUT = `${DATA_DIR}snapshot-meta.json`;
 
@@ -121,8 +122,9 @@ const disks = snap.disks;
 const raw = encodeSnapshot(snap);
 console.log(`[${sec()}] Snapshot encoded in ${Date.now() - tSnap}ms! raw=${(raw.length / 1048576).toFixed(1)} MiB`);
 
-// Compress to .zst (primary) and .gz (fallback) into .tmp files, then rename atomically
+// Compress to .zst, .br (preferred on Cloudflare Workers), and .gz (fallback) into .tmp files, then rename atomically
 const zstTmp = `${SNAP_ZST}.tmp`;
+const brTmp = `${SNAP_BR}.tmp`;
 const gzTmp = `${SNAP_GZ}.tmp`;
 console.log(`[${sec()}] Compressing zstd -12 -> ${SNAP_ZST}...`);
 await new Promise((resolve, reject) => {
@@ -145,10 +147,41 @@ await new Promise((resolve, reject) => {
   pump();
 });
 
+async function streamCompress(transform, outPath) {
+  await new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(outPath);
+    out.on("error", reject);
+    transform.on("error", reject);
+    out.on("finish", resolve);
+    transform.pipe(out);
+    let off = 0;
+    const CHUNK = 8 * 1024 * 1024;
+    function pump() {
+      while (off < raw.length) {
+        const slice = raw.subarray(off, Math.min(off + CHUNK, raw.length));
+        off += slice.length;
+        if (!transform.write(slice)) {
+          transform.once("drain", pump);
+          return;
+        }
+      }
+      transform.end();
+    }
+    pump();
+  });
+}
+
+console.log(`[${sec()}] Compressing brotli -q 6 -> ${SNAP_BR}...`);
+await streamCompress(
+  zlib.createBrotliCompress({ params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6, [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length } }),
+  brTmp
+);
+
 console.log(`[${sec()}] Compressing gzip -6 -> ${SNAP_GZ}...`);
-fs.writeFileSync(gzTmp, zlib.gzipSync(raw, { level: 6 }));
+await streamCompress(zlib.createGzip({ level: 6 }), gzTmp);
 
 const zstSize = fs.statSync(zstTmp).size;
+const brSize = fs.statSync(brTmp).size;
 const gzSize = fs.statSync(gzTmp).size;
 const snapKey = `${MEM_MIB}-${String(digest || etag || "v1").replace(/[^a-z0-9]/gi, "").slice(-12)}`;
 const meta = {
@@ -162,16 +195,18 @@ const meta = {
   zram: ZRAM,
   snapRawBytes: raw.length,
   snapZstBytes: zstSize,
+  snapBrBytes: brSize,
   snapGzBytes: gzSize,
   erofsReadMiB: Number(bytesBeforeSnap),
   disks,
   capturedAt: new Date().toISOString(),
 };
 fs.renameSync(zstTmp, SNAP_ZST);
+fs.renameSync(brTmp, SNAP_BR);
 fs.renameSync(gzTmp, SNAP_GZ);
 fs.writeFileSync(META_OUT, JSON.stringify(meta, null, 2) + "\n");
 const pinnedOut = new URL("../src/snapshot.json", import.meta.url).pathname;
 fs.writeFileSync(pinnedOut, JSON.stringify({ bootUrl, etag, snapKey, memoryMiB: MEM_MIB }, null, 2) + "\n");
 console.log(
-  `[${sec()}] DONE! snapKey=${snapKey} raw=${(raw.length / 1048576).toFixed(1)} MiB, zst=${(zstSize / 1048576).toFixed(1)} MiB, gz=${(gzSize / 1048576).toFixed(1)} MiB`
+  `[${sec()}] DONE! snapKey=${snapKey} raw=${(raw.length / 1048576).toFixed(1)} MiB, zst=${(zstSize / 1048576).toFixed(1)} MiB, br=${(brSize / 1048576).toFixed(1)} MiB, gz=${(gzSize / 1048576).toFixed(1)} MiB`
 );

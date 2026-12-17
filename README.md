@@ -8,7 +8,7 @@ Live demo: [unblender.unoci.dev](https://unblender.unoci.dev)
 
 ## WebMCP
 
-Exposes 7 tools on `document.modelContext` (`inspect`, `search_assets`, `import_asset`, `run_bpy`, `snapshot_view`, `read_image`, `undo`) backed by a resident Blender 4.3 process and Poly Haven CC0 models/HDRIs.
+Exposes 7 tools on `document.modelContext` (`inspect`, `search_assets`, `import_asset`, `run_bpy`, `snapshot_view`, `read_image`, `undo`) backed by a resident Blender 4.3 process and Poly Haven CC0 models, PBR textures, and HDRIs.
 
 **`chrome-devtools` CLI:**
 

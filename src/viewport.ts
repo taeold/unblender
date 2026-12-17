@@ -14,9 +14,23 @@ export interface CutMeta {
   end_frame: number;
 }
 
+export interface LightMeta {
+  name: string;
+  type: "POINT" | "SPOT" | "SUN" | "AREA";
+  color: [number, number, number];
+  energy: number;
+  pos: [number, number, number];
+  dir: [number, number, number];
+  shadow?: boolean;
+  spot_size?: number;
+  spot_blend?: number;
+  size?: number;
+}
+
 export interface SceneMeta {
   cuts?: CutMeta[];
   hdri?: { id: string; exposure?: number; bg_blur?: number } | null;
+  lights?: LightMeta[];
   frame_range?: [number, number];
   fps?: number;
   has_animations?: boolean;
@@ -29,6 +43,9 @@ export class UnblenderViewport {
   private controls: OrbitControls;
   private pmrem: THREE.PMREMGenerator;
   private defaultEnv: THREE.Texture;
+  private defaultKey: THREE.DirectionalLight;
+  private defaultHemi: THREE.HemisphereLight;
+  private sceneLights: THREE.Group;
   private grid: THREE.GridHelper;
   private starterCube: THREE.Mesh;
   private rootGroup: THREE.Group | null = null;
@@ -73,22 +90,28 @@ export class UnblenderViewport {
     this.grid = new THREE.GridHelper(20, 20, 0x4b5263, 0x323640);
     this.scene.add(this.grid);
 
-    // Classic studio lighting
+    // Classic studio lighting (active when the Blender scene has no lights of its own)
     const key = new THREE.DirectionalLight(0xfff6e8, 2.1);
     key.position.set(5, 8, 5);
     key.castShadow = true;
-    key.shadow.mapSize.set(1024, 1024);
-    key.shadow.camera.near = 0.5;
+    key.shadow.mapSize.set(2048, 2048);
+    key.shadow.camera.near = 0.2;
     key.shadow.camera.far = 30;
-    key.shadow.camera.left = -8;
-    key.shadow.camera.right = 8;
-    key.shadow.camera.top = 8;
-    key.shadow.camera.bottom = -8;
-    key.shadow.bias = -0.0005;
-    key.shadow.normalBias = 0.02;
+    key.shadow.camera.left = -4;
+    key.shadow.camera.right = 4;
+    key.shadow.camera.top = 4;
+    key.shadow.camera.bottom = -4;
+    key.shadow.bias = -0.0004;
+    key.shadow.normalBias = 0.015;
     this.scene.add(key);
+    this.scene.add(key.target);
+    this.defaultKey = key;
 
-    this.scene.add(new THREE.HemisphereLight(0xcbe0ff, 0x363432, 0.55));
+    this.defaultHemi = new THREE.HemisphereLight(0xcbe0ff, 0x363432, 0.55);
+    this.scene.add(this.defaultHemi);
+
+    this.sceneLights = new THREE.Group();
+    this.scene.add(this.sceneLights);
 
     // Iconic Blender default cube shown until first scene loads
     const cubeGeo = new THREE.BoxGeometry(1.2, 1.2, 1.2);
@@ -158,6 +181,109 @@ export class UnblenderViewport {
     });
   }
 
+  private getSceneSphere(): THREE.Sphere {
+    const box = new THREE.Box3();
+    if (this.rootGroup) box.setFromObject(this.rootGroup);
+    else box.setFromObject(this.starterCube);
+    if (box.isEmpty()) box.set(new THREE.Vector3(-0.5, 0, -0.5), new THREE.Vector3(0.5, 1, 0.5));
+    return box.getBoundingSphere(new THREE.Sphere());
+  }
+
+  private fitDirShadow(light: THREE.DirectionalLight, center: THREE.Vector3, radius: number, dirToLight: THREE.Vector3): void {
+    const r = Math.max(0.8, Math.min(radius * 1.45, 24));
+    light.target.position.copy(center);
+    light.position.copy(center).addScaledVector(dirToLight, Math.max(4, r * 2.4));
+    light.shadow.camera.left = -r;
+    light.shadow.camera.right = r;
+    light.shadow.camera.top = r;
+    light.shadow.camera.bottom = -r;
+    light.shadow.camera.near = 0.1;
+    light.shadow.camera.far = Math.max(16, r * 6);
+    light.shadow.camera.updateProjectionMatrix();
+    light.target.updateMatrixWorld();
+  }
+
+  private applyLights(lights?: LightMeta[]): void {
+    while (this.sceneLights.children.length > 0) {
+      const ch = this.sceneLights.children.pop()!;
+      const l = ch as THREE.Light & { shadow?: { map?: THREE.WebGLRenderTarget | null }; dispose?: () => void };
+      l.shadow?.map?.dispose();
+      l.dispose?.();
+    }
+    const sphere = this.getSceneSphere();
+    const hasHdri = Boolean(this.loadedHdriId);
+    const list = (lights || []).filter((l) => l.energy > 0);
+
+    if (list.length === 0) {
+      this.defaultKey.visible = true;
+      this.fitDirShadow(this.defaultKey, sphere.center, sphere.radius, new THREE.Vector3(5, 8, 5).normalize());
+      this.defaultHemi.intensity = 0.55;
+      this.scene.environmentIntensity = hasHdri ? 1.0 : 0.72;
+      return;
+    }
+
+    this.defaultKey.visible = false;
+    this.defaultHemi.intensity = hasHdri ? 0.0 : 0.12;
+    this.scene.environmentIntensity = hasHdri ? 0.55 : 0.25;
+
+    // Cap shadow-casting lights to the 4 strongest so WebGL2 texture units stay safe.
+    const ranked = [...list].sort((a, b) => (b.type === "SUN" ? b.energy * 100 : b.energy) - (a.type === "SUN" ? a.energy * 100 : a.energy));
+    let shadowsLeft = 4;
+
+    for (const lm of ranked) {
+      const col = new THREE.Color().setRGB(lm.color[0], lm.color[1], lm.color[2], THREE.LinearSRGBColorSpace);
+      const canShadow = lm.shadow !== false && shadowsLeft > 0;
+      const pos = this.bl2three(lm.pos);
+      const dir = this.bl2three(lm.dir).normalize();
+
+      if (lm.type === "SUN") {
+        const sun = new THREE.DirectionalLight(col, lm.energy);
+        this.sceneLights.add(sun);
+        this.sceneLights.add(sun.target);
+        if (canShadow) {
+          shadowsLeft--;
+          sun.castShadow = true;
+          sun.shadow.mapSize.set(2048, 2048);
+          sun.shadow.bias = -0.0004;
+          sun.shadow.normalBias = 0.015;
+        }
+        this.fitDirShadow(sun, sphere.center, sphere.radius, dir.clone().negate());
+      } else if (lm.type === "POINT") {
+        const pt = new THREE.PointLight(col, lm.energy / (4 * Math.PI), 0, 2);
+        pt.position.copy(pos);
+        if (canShadow) {
+          shadowsLeft--;
+          pt.castShadow = true;
+          pt.shadow.mapSize.set(1024, 1024);
+          pt.shadow.camera.near = 0.05;
+          pt.shadow.camera.far = Math.max(16, sphere.radius * 5);
+          pt.shadow.bias = -0.0005;
+          pt.shadow.normalBias = 0.02;
+        }
+        this.sceneLights.add(pt);
+      } else {
+        const isArea = lm.type === "AREA";
+        const angle = isArea ? Math.PI * 0.42 : Math.min(Math.PI / 2, (lm.spot_size ?? Math.PI / 4) * 0.5);
+        const penumbra = isArea ? 0.85 : Math.max(0, Math.min(1, lm.spot_blend ?? 0.3));
+        const spot = new THREE.SpotLight(col, lm.energy / (4 * Math.PI), 0, angle, penumbra, 2);
+        spot.position.copy(pos);
+        spot.target.position.copy(pos).add(dir);
+        this.sceneLights.add(spot);
+        this.sceneLights.add(spot.target);
+        spot.target.updateMatrixWorld();
+        if (canShadow) {
+          shadowsLeft--;
+          spot.castShadow = true;
+          spot.shadow.mapSize.set(1024, 1024);
+          spot.shadow.camera.near = 0.05;
+          spot.shadow.camera.far = Math.max(16, sphere.radius * 5);
+          spot.shadow.bias = -0.0004;
+          spot.shadow.normalBias = 0.02;
+        }
+      }
+    }
+  }
+
   private disposeRoot(): void {
     if (!this.rootGroup) return;
     const mats = new Set<THREE.Material>();
@@ -220,8 +346,13 @@ export class UnblenderViewport {
         e: [number, number, number];
         es: number;
         t: number;
+        rt?: number;
+        mt?: number;
+        nt?: number;
+        ns?: number;
+        uvs?: [number, number];
       }>;
-      textures: Array<{ mime: string; off: number; len: number }>;
+      textures: Array<{ mime: string; off: number; len: number; srgb?: boolean }>;
     };
     const dataBase = 8 + hdrLen;
 
@@ -232,7 +363,7 @@ export class UnblenderViewport {
           const blob = new Blob([new Uint8Array(ab, dataBase + t.off, t.len)], { type: t.mime });
           const bmp = await createImageBitmap(blob, { imageOrientation: "flipY" });
           const tex = new THREE.Texture(bmp as unknown as HTMLImageElement);
-          tex.colorSpace = THREE.SRGBColorSpace;
+          tex.colorSpace = t.srgb === false ? THREE.NoColorSpace : THREE.SRGBColorSpace;
           tex.wrapS = THREE.RepeatWrapping;
           tex.wrapT = THREE.RepeatWrapping;
           tex.flipY = false;
@@ -245,7 +376,21 @@ export class UnblenderViewport {
       })
     );
 
+    const bindTex = (idx: number | undefined, uvs: [number, number]): THREE.Texture | null => {
+      if (idx === undefined || idx < 0) return null;
+      const base = decodedTex[idx];
+      if (!base) return null;
+      if (uvs[0] === 1 && uvs[1] === 1) return base;
+      const c = base.clone();
+      c.repeat.set(uvs[0], uvs[1]);
+      c.needsUpdate = true;
+      return c;
+    };
+
     const makeMat = (md: (typeof hdr.materials)[number], doubleSide: boolean) => {
+      const uvs: [number, number] = md.uvs ?? [1, 1];
+      const normMap = bindTex(md.nt, uvs);
+      const ns = md.ns ?? 1.0;
       const mat = new THREE.MeshStandardMaterial({
         color: new THREE.Color().setRGB(md.c[0], md.c[1], md.c[2], THREE.LinearSRGBColorSpace),
         roughness: md.r,
@@ -253,7 +398,11 @@ export class UnblenderViewport {
         transparent: md.a < 0.99,
         opacity: md.a,
         side: doubleSide ? THREE.DoubleSide : THREE.FrontSide,
-        map: md.t >= 0 ? decodedTex[md.t] : null,
+        map: bindTex(md.t, uvs),
+        roughnessMap: bindTex(md.rt, uvs),
+        metalnessMap: bindTex(md.mt, uvs),
+        normalMap: normMap,
+        normalScale: normMap ? new THREE.Vector2(ns, ns) : undefined,
       });
       if (md.es > 0) {
         mat.emissive.setRGB(md.e[0], md.e[1], md.e[2], THREE.LinearSRGBColorSpace);
@@ -324,6 +473,7 @@ export class UnblenderViewport {
     this.rootGroup = root;
     this.scene.add(root);
     root.updateMatrixWorld(true);
+    this.applyLights(meta.lights);
 
     if (meta.cuts && meta.cuts.length > 0) {
       this.setView({ cut: meta.cuts[0].name, frame: meta.cuts[0].start_frame });
@@ -369,6 +519,7 @@ export class UnblenderViewport {
       );
     });
 
+    this.applyLights(meta.lights);
     if (meta.cuts && meta.cuts.length > 0) {
       this.setView({ cut: meta.cuts[0].name, frame: meta.cuts[0].start_frame });
     } else {
@@ -379,6 +530,7 @@ export class UnblenderViewport {
   async updateMeta(meta: SceneMeta = {}): Promise<void> {
     this.meta = meta;
     await this.applyHdri(meta.hdri ?? null);
+    this.applyLights(meta.lights);
     const cuts = meta.cuts || [];
     if (cuts.length > 0) {
       const keep = this.activeCut ? cuts.find((c) => c.name === this.activeCut) : null;
@@ -403,6 +555,7 @@ export class UnblenderViewport {
     this.scene.background = new THREE.Color(0x23262d);
     this.grid.visible = true;
     this.loadedHdriId = null;
+    this.applyLights([]);
     this.starterCube.visible = true;
     this.camera.fov = 40;
     this.camera.updateProjectionMatrix();
@@ -472,21 +625,21 @@ export class UnblenderViewport {
       }
     } else {
       this.activeCut = null;
-      const box = new THREE.Box3();
-      if (this.rootGroup) box.setFromObject(this.rootGroup);
-      else box.setFromObject(this.starterCube);
-      if (box.isEmpty()) box.set(new THREE.Vector3(-1, 0, -1), new THREE.Vector3(1, 2, 1));
-      const center = box.getCenter(new THREE.Vector3());
-      const radius = Math.max(1.2, box.getSize(new THREE.Vector3()).length() * 0.65);
-      this.camera.fov = 38;
+      const sphere = this.getSceneSphere();
+      const center = sphere.center;
+      const fov = 38;
+      this.camera.fov = fov;
       this.camera.updateProjectionMatrix();
+      const halfFov = THREE.MathUtils.degToRad(fov * 0.5);
+      const minAspect = Math.min(1, this.camera.aspect || 1);
+      const dist = (Math.max(0.25, sphere.radius) / Math.sin(halfFov * minAspect)) * 1.12;
       const v = opts.view || "hero";
-      if (v === "front") this.camera.position.set(center.x, center.y + radius * 0.15, center.z + radius * 1.45);
-      else if (v === "back") this.camera.position.set(center.x, center.y + radius * 0.15, center.z - radius * 1.45);
-      else if (v === "left") this.camera.position.set(center.x - radius * 1.45, center.y + radius * 0.2, center.z);
-      else if (v === "right") this.camera.position.set(center.x + radius * 1.45, center.y + radius * 0.2, center.z);
-      else if (v === "top") this.camera.position.set(center.x, center.y + radius * 1.9, center.z + 0.01);
-      else this.camera.position.set(center.x + radius * 1.05, center.y + radius * 0.55, center.z + radius * 1.15);
+      if (v === "front") this.camera.position.set(center.x, center.y + dist * 0.12, center.z + dist);
+      else if (v === "back") this.camera.position.set(center.x, center.y + dist * 0.12, center.z - dist);
+      else if (v === "left") this.camera.position.set(center.x - dist, center.y + dist * 0.14, center.z);
+      else if (v === "right") this.camera.position.set(center.x + dist, center.y + dist * 0.14, center.z);
+      else if (v === "top") this.camera.position.set(center.x, center.y + dist * 1.25, center.z + 0.01);
+      else this.camera.position.set(center.x + dist * 0.65, center.y + dist * 0.36, center.z + dist * 0.72);
       this.controls.target.copy(center);
       this.controls.update();
     }

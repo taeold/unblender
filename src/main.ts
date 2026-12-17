@@ -25,6 +25,12 @@ const statusDot = document.getElementById("status-dot") as HTMLElement;
 const statusText = document.getElementById("status-text") as HTMLElement;
 const cutSelect = document.getElementById("cut-select") as HTMLSelectElement;
 const btnPlay = document.getElementById("btn-play") as HTMLButtonElement;
+const btnRender = document.getElementById("btn-render") as HTMLButtonElement;
+const renderModal = document.getElementById("render-modal") as HTMLElement;
+const renderName = document.getElementById("render-name") as HTMLElement;
+const renderImg = document.getElementById("render-img") as HTMLImageElement;
+const btnRenderDl = document.getElementById("btn-render-dl") as HTMLAnchorElement;
+const btnRenderClose = document.getElementById("btn-render-close") as HTMLButtonElement;
 const btnSample = document.getElementById("btn-sample") as HTMLButtonElement;
 const btnOpen = document.getElementById("btn-open") as HTMLButtonElement;
 const downloadWrap = document.getElementById("download-wrap") as HTMLElement;
@@ -155,7 +161,7 @@ function updateCutsUi(meta: SceneMeta, sceneLoaded: boolean, label?: string) {
       cuts.map((c) => `<option value="${c.name}">${c.name}</option>`).join("");
     cutSelect.value = cuts[0].name;
     cutSelect.hidden = false;
-    btnPlay.hidden = false;
+    btnPlay.hidden = !hasAnimations && cuts.length < 2;
   } else {
     cutSelect.hidden = true;
     btnPlay.hidden = !hasAnimations;
@@ -390,7 +396,15 @@ document.addEventListener("click", (e) => {
   }
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !downloadMenu.hidden) setDownloadMenuOpen(false);
+  if (e.key === "Escape") {
+    if (!downloadMenu.hidden) setDownloadMenuOpen(false);
+    if (!renderModal.hidden) renderModal.hidden = true;
+  }
+});
+btnRender.addEventListener("click", () => { renderModal.hidden = false; });
+btnRenderClose.addEventListener("click", () => { renderModal.hidden = true; });
+renderModal.addEventListener("click", (e) => {
+  if (e.target === renderModal) renderModal.hidden = true;
 });
 btnDlGlb.addEventListener("click", () => {
   setDownloadMenuOpen(false);
@@ -452,6 +466,9 @@ btnReset.addEventListener("click", async () => {
     await vm.exec("sh", ["-c", "rm -rf /work/uploads/* /work/out/* /tmp/ub_undo/*"], { user: "root" });
     await rpc({ op: "run_bpy", code: "ub.reset()", export: false, undo: false });
     viewport.resetToStarter();
+    btnRender.hidden = true;
+    renderModal.hidden = true;
+    renderImg.removeAttribute("src");
     updateCutsUi({}, false, "Ready");
     setStatus("ready", "Ready");
   } catch (err) {
@@ -477,6 +494,16 @@ const webmcp = registerUnblenderWebMcp({
   onAgentActivity: () => {
     agentActive = true;
     showPopover(false);
+  },
+  onImageRead: ({ path, dataUrl, mimeType }) => {
+    const base = path.split("/").pop() || "render.png";
+    const ext = mimeType === "image/jpeg" ? ".jpg" : mimeType === "image/webp" ? ".webp" : ".png";
+    const filename = /\.(png|jpe?g|webp)$/i.test(base) ? base.replace(/\.(png|jpe?g|webp)$/i, ext) : `${base}${ext}`;
+    renderName.textContent = filename;
+    renderImg.src = dataUrl;
+    btnRenderDl.href = dataUrl;
+    btnRenderDl.download = filename;
+    btnRender.hidden = false;
   },
   setStatus,
   getIdleLabel: () => sceneLabel,
