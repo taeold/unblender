@@ -61,7 +61,7 @@ const hasOriginTrial = Boolean(document.querySelector('meta[http-equiv="origin-t
 const mcpFlags = hasOriginTrial
   ? "--categoryExperimentalWebmcp"
   : "--categoryExperimentalWebmcp --chromeArg=--enable-features=WebMCP";
-const promptString = `Open ${pageUrl} with Chrome DevTools MCP (${mcpFlags}, e.g. npx -y -p chrome-devtools-mcp chrome-devtools start), wait until it says Ready, and use its WebMCP tools to build a cozy desk with a lamp and coffee mug.`;
+const promptString = `Open ${pageUrl} with Chrome DevTools MCP (${mcpFlags}, e.g. npx -y -p chrome-devtools-mcp chrome-devtools start) and use its WebMCP tools to build a cozy desk with a lamp and coffee mug.`;
 agentPromptText.textContent = promptString;
 
 function showPopover(visible: boolean) {
