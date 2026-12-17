@@ -10,6 +10,8 @@ Live demo: [unblender.unoci.dev](https://unblender.unoci.dev)
 
 Exposes 7 tools on `document.modelContext` (`inspect`, `search_assets`, `import_asset`, `run_bpy`, `snapshot_view`, `read_image`, `undo`) backed by a resident Blender 4.3 process and Poly Haven CC0 models, PBR textures, and HDRIs.
 
+Optional agent skill: [skills/unblender/SKILL.md](./skills/unblender/SKILL.md) (not required - the app works out of the box with just the prompt in the UI).
+
 **`chrome-devtools` CLI:**
 
 ```bash

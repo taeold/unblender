@@ -136,7 +136,7 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
     {
       name: "run_bpy",
       description:
-        "Execute Python in full Blender 4.3 bpy inside WASM (1 CPU, 2 GiB RAM + 1 GiB zram): supports Geometry Nodes, bmesh, modifiers, bevels, Principled BSDF PBR, rigging, keyframes, and glTF/OBJ import. Preloaded: bpy, bmesh, np, ub. Viewport preview (snapshot_view) is instant WebGL2 with Principled BSDF PBR maps (base color, roughness, metallic, normal, UV tiling), HDRI, and live bpy.data.lights (POINT/SPOT/SUN/AREA with shadows; adding any scene light replaces the default key rig). Arbitrary procedural shader node graphs only render in Cycles, not the viewport. No EEVEE/GPU inside the guest; Cycles CPU (bpy.ops.render.render(write_still=True)) works for low-res/low-sample final stills (ub.set_hdri also wires the Blender world shader) - save to /work/out/*.png with export: false and retrieve via read_image (stdout is capped at 4,000 chars). Two-step assets: call import_asset(id) first, then ub.import_asset(...), ub.import_texture(...), or ub.set_hdri(...). Helpers (meters): ub.reset(), ub.import_asset(asset_id, name=None, location=(0,0,0), rotation_deg=(0,0,0), target_height=None, target_width=None, target_depth=None, max_dim=None, scale=1.0), ub.import_texture(asset_id, name=None, scale=(1,1), rough_scale=1.0, normal_strength=1.0, color_tint=None), ub.add_light(name, type='POINT', location=(0,0,2), target=None, color=(1,1,1), energy=50.0, spot_deg=45.0, spot_blend=0.3, size=0.25), ub.add_cut(name, location, target, lens_mm=35, start_frame=1, end_frame=48), ub.set_hdri(asset_id, exposure=1.0, bg_blur=0.04), ub.make_material(name, color=(0.8,0.8,0.8), rough=0.45, metal=0.0, emit_col=None, emit_str=0.0, roughness=None, metallic=None), ub.add_box(name, size, location, rotation_deg=(0,0,0), bevel=0.005, material=None).",
+        "Execute Python in full Blender 4.3 bpy inside WASM (1 CPU, 2 GiB RAM + 1 GiB zram): supports Geometry Nodes, bmesh, modifiers, bevels, Principled BSDF PBR, vertex colors, rigging, keyframes, and glTF/OBJ import. Preloaded: bpy, bmesh, np, ub. Viewport preview (snapshot_view) is instant WebGL2 with AgX tone mapping, Principled BSDF PBR maps (base color, roughness, metallic, normal, UV tiling), vertex colors/color attributes, HDRI/world background, and live bpy.data.lights (POINT/SPOT/SUN/AREA with shadows; adding any scene light replaces the default key rig). Emissive meshes glow but don't bounce light in WebGL2; procedural shader nodes only render in Cycles (viewport_warnings flags them). No EEVEE/GPU inside the guest; Cycles CPU (bpy.ops.render.render(write_still=True)) works for low-res/low-sample final stills (ub.set_hdri also wires the Blender world shader) - save to /work/out/*.png with export: false and retrieve via read_image (stdout is capped at 4,000 chars). Two-step assets: call import_asset(id) first, then ub.import_asset(...), ub.import_texture(...), or ub.set_hdri(...). Helpers (meters): ub.reset(), ub.import_asset(asset_id, name=None, location=(0,0,0), rotation_deg=(0,0,0), target_height=None, target_width=None, target_depth=None, max_dim=None, scale=1.0), ub.import_texture(asset_id, name=None, scale=(1,1), rough_scale=1.0, normal_strength=1.0, color_tint=None), ub.add_light(name, type='POINT', location=(0,0,2), target=None, color=(1,1,1), energy=50.0, spot_deg=45.0, spot_blend=0.3, size=0.25), ub.add_cut(name, location, target, lens_mm=35, start_frame=1, end_frame=48), ub.set_hdri(asset_id, exposure=1.0, bg_blur=0.04), ub.make_material(name, color=(0.8,0.8,0.8), rough=0.45, metal=0.0, emit_col=None, emit_str=0.0, roughness=None, metallic=None), ub.add_box(name, size, location, rotation_deg=(0,0,0), bevel=0.005, material=None), ub.measure(name_a, name_b).",
       inputSchema: {
         type: "object",
         properties: {
@@ -170,20 +170,51 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
     {
       name: "snapshot_view",
       description:
-        "Move the viewport camera to a named cut or preset angle and return a compact JPEG preview (max 960px wide). Use take_screenshot instead if you need a full-resolution PNG saved to a file.",
+        "Capture a compact JPEG preview (max 960px wide) from a named cut or preset angle. Pass `focus` (object or asset name) to frame a specific part tightly, and/or `views` (e.g. ['hero','front','left','top']) for a labeled multi-view contact sheet in one call. Use take_screenshot instead for a full-resolution PNG saved to a file.",
       inputSchema: {
         type: "object",
         properties: {
           cut: { type: "string" },
           view: { type: "string", enum: ["hero", "front", "back", "left", "right", "top"] },
+          focus: { type: "string", description: "Optional object or imported-asset name to frame tightly" },
+          views: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional list of up to 6 preset angles or cut names rendered as a labeled contact sheet (preserves active camera)",
+          },
           frame: { type: "number" },
         },
       },
-      execute: async (args: { cut?: string; view?: "hero" | "front" | "back" | "left" | "right" | "top"; frame?: number }) => {
-        bridge.viewport.setView(args || {});
+      execute: async (args: {
+        cut?: string;
+        view?: "hero" | "front" | "back" | "left" | "right" | "top";
+        focus?: string;
+        views?: string[];
+        frame?: number;
+      }) => {
+        if (Array.isArray(args?.views) && args.views.length > 0) {
+          const { dataUrl, focusFound } = bridge.viewport.snapshotContactSheet(args.views, {
+            focus: args.focus,
+            frame: args.frame,
+            maxWidth: 960,
+            quality: 0.82,
+          });
+          return {
+            ok: true,
+            mimeType: "image/jpeg",
+            dataUrl,
+            ...(args.focus && !focusFound ? { warning: `Focus object '${args.focus}' not found; framed full scene.` } : {}),
+          };
+        }
+        const { focusFound } = bridge.viewport.setView(args || {});
         bridge.onViewChanged(bridge.viewport.getActiveCut());
         const dataUrl = bridge.viewport.snapshotDataUrl({ maxWidth: 960, quality: 0.82 });
-        return { ok: true, mimeType: "image/jpeg", dataUrl };
+        return {
+          ok: true,
+          mimeType: "image/jpeg",
+          dataUrl,
+          ...(args?.focus && !focusFound ? { warning: `Focus object '${args.focus}' not found; framed full scene.` } : {}),
+        };
       },
     },
     {
@@ -270,7 +301,11 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
             const out: any = await t.execute(input || {});
             if ((t.name === "snapshot_view" || t.name === "read_image") && typeof out?.dataUrl === "string") {
               const base64 = out.dataUrl.replace(/^data:image\/[a-z0-9.+-]+;base64,/, "");
-              return { content: [{ type: "image", data: base64, mimeType: out.mimeType || "image/jpeg" }] };
+              const content: Array<Record<string, string>> = [
+                { type: "image", data: base64, mimeType: out.mimeType || "image/jpeg" },
+              ];
+              if (typeof out.warning === "string") content.push({ type: "text", text: out.warning });
+              return { content };
             }
             return { content: [{ type: "text", text: JSON.stringify(out) }] };
           },

@@ -28,8 +28,12 @@ export interface LightMeta {
 }
 
 export interface SceneMeta {
+  scene_id?: string;
+  revision?: number;
+  active_camera?: string | null;
   cuts?: CutMeta[];
   hdri?: { id: string; exposure?: number; bg_blur?: number } | null;
+  world_bg?: [number, number, number, number] | null;
   lights?: LightMeta[];
   frame_range?: [number, number];
   fps?: number;
@@ -53,6 +57,7 @@ export class UnblenderViewport {
   private gltfLoader = new GLTFLoader();
   private rgbeLoader = new RGBELoader();
   private loadedHdriId: string | null = null;
+  private texCache = new Map<string, THREE.Texture>();
   private meta: SceneMeta = {};
   private playing = false;
   private currentFrame = 1;
@@ -65,7 +70,7 @@ export class UnblenderViewport {
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMapping = THREE.AgXToneMapping;
     this.renderer.toneMappingExposure = 1.05;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 
@@ -223,8 +228,8 @@ export class UnblenderViewport {
     }
 
     this.defaultKey.visible = false;
-    this.defaultHemi.intensity = hasHdri ? 0.0 : 0.12;
-    this.scene.environmentIntensity = hasHdri ? 0.55 : 0.25;
+    this.defaultHemi.intensity = hasHdri ? 0.0 : 0.22;
+    this.scene.environmentIntensity = hasHdri ? 0.55 : 0.35;
 
     // Cap shadow-casting lights to the 4 strongest so WebGL2 texture units stay safe.
     const ranked = [...list].sort((a, b) => (b.type === "SUN" ? b.energy * 100 : b.energy) - (a.type === "SUN" ? a.energy * 100 : a.energy));
@@ -263,9 +268,11 @@ export class UnblenderViewport {
         this.sceneLights.add(pt);
       } else {
         const isArea = lm.type === "AREA";
-        const angle = isArea ? Math.PI * 0.42 : Math.min(Math.PI / 2, (lm.spot_size ?? Math.PI / 4) * 0.5);
-        const penumbra = isArea ? 0.85 : Math.max(0, Math.min(1, lm.spot_blend ?? 0.3));
-        const spot = new THREE.SpotLight(col, lm.energy / (4 * Math.PI), 0, angle, penumbra, 2);
+        const angle = isArea ? Math.PI * 0.44 : Math.min(Math.PI / 2, (lm.spot_size ?? Math.PI / 4) * 0.5);
+        const penumbra = isArea ? 0.9 : Math.max(0, Math.min(1, lm.spot_blend ?? 0.3));
+        // Blender AREA lights emit over a hemisphere (W/pi normal cd), POINT/SPOT over a sphere (W/4pi).
+        const intensity = isArea ? lm.energy / Math.PI : lm.energy / (4 * Math.PI);
+        const spot = new THREE.SpotLight(col, intensity, 0, angle, penumbra, 2);
         spot.position.copy(pos);
         spot.target.position.copy(pos).add(dir);
         this.sceneLights.add(spot);
@@ -284,8 +291,34 @@ export class UnblenderViewport {
     }
   }
 
+  private applyWorldBg(worldBg?: [number, number, number, number] | null): void {
+    if (this.loadedHdriId) return;
+    if (worldBg && worldBg.length >= 4 && worldBg[3] > 0) {
+      const s = worldBg[3];
+      const r = worldBg[0] * s, g = worldBg[1] * s, b = worldBg[2] * s;
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      this.scene.background = new THREE.Color().setRGB(r, g, b, THREE.LinearSRGBColorSpace);
+      this.defaultHemi.color.setRGB(worldBg[0], worldBg[1], worldBg[2], THREE.LinearSRGBColorSpace).lerp(new THREE.Color(0xffffff), 0.2);
+      this.defaultHemi.intensity = Math.max(0.14, Math.min(1.1, lum * 0.9 + 0.12));
+    } else {
+      this.scene.background = new THREE.Color(0x23262d);
+      this.defaultHemi.color.setHex(0xcbe0ff);
+    }
+  }
+
+  getCachedTextureKeys(): string[] {
+    return Array.from(this.texCache.keys());
+  }
+
+  private clearTexCache(): void {
+    for (const t of this.texCache.values()) t.dispose();
+    this.texCache.clear();
+  }
+
   private disposeRoot(): void {
     if (!this.rootGroup) return;
+    const cachedSources = new Set<unknown>();
+    for (const t of this.texCache.values()) cachedSources.add(t.source);
     const mats = new Set<THREE.Material>();
     const texs = new Set<THREE.Texture>();
     this.rootGroup.traverse((o) => {
@@ -298,8 +331,9 @@ export class UnblenderViewport {
     });
     for (const mat of mats) {
       for (const v of Object.values(mat)) {
-        if (v && (v as THREE.Texture).isTexture && v !== this.defaultEnv) {
-          texs.add(v as THREE.Texture);
+        const tv = v as THREE.Texture | undefined;
+        if (tv && tv.isTexture && tv !== this.defaultEnv && !cachedSources.has(tv.source)) {
+          texs.add(tv);
         }
       }
       mat.dispose();
@@ -327,6 +361,7 @@ export class UnblenderViewport {
     const hdr = JSON.parse(hdrText) as {
       meshes: Array<{
         n: string;
+        p?: string;
         nv: number;
         nt: number;
         idx: boolean;
@@ -334,6 +369,7 @@ export class UnblenderViewport {
         po: number;
         io?: number;
         uo?: number;
+        co?: number;
         ms: number[];
         mw: number[];
         g?: Array<[number, number, number]>;
@@ -351,14 +387,21 @@ export class UnblenderViewport {
         nt?: number;
         ns?: number;
         uvs?: [number, number];
+        vc?: number;
       }>;
-      textures: Array<{ mime: string; off: number; len: number; srgb?: boolean }>;
+      textures: Array<{ key?: string; cached?: boolean; mime?: string; off?: number; len?: number; srgb?: boolean }>;
     };
     const dataBase = 8 + hdrLen;
 
-    // Decode unique raw textures once via browser-native createImageBitmap
+    // Decode unique raw textures once and reuse cached entries across edits
     const decodedTex: Array<THREE.Texture | null> = await Promise.all(
       (hdr.textures || []).map(async (t) => {
+        const srgbFlag = t.srgb === false ? 0 : 1;
+        const cacheId = t.key ? `${t.key}:${srgbFlag}` : null;
+        if (t.cached && cacheId) {
+          return this.texCache.get(cacheId) ?? null;
+        }
+        if (t.off === undefined || t.len === undefined || !t.mime) return null;
         try {
           const blob = new Blob([new Uint8Array(ab, dataBase + t.off, t.len)], { type: t.mime });
           const bmp = await createImageBitmap(blob, { imageOrientation: "flipY" });
@@ -369,6 +412,16 @@ export class UnblenderViewport {
           tex.flipY = false;
           tex.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
           tex.needsUpdate = true;
+          if (cacheId) {
+            if (this.texCache.size >= 64) {
+              const oldest = this.texCache.keys().next().value;
+              if (oldest !== undefined) {
+                this.texCache.get(oldest)?.dispose();
+                this.texCache.delete(oldest);
+              }
+            }
+            this.texCache.set(cacheId, tex);
+          }
           return tex;
         } catch {
           return null;
@@ -387,7 +440,7 @@ export class UnblenderViewport {
       return c;
     };
 
-    const makeMat = (md: (typeof hdr.materials)[number], doubleSide: boolean) => {
+    const makeMat = (md: (typeof hdr.materials)[number], doubleSide: boolean, hasVc: boolean) => {
       const uvs: [number, number] = md.uvs ?? [1, 1];
       const normMap = bindTex(md.nt, uvs);
       const ns = md.ns ?? 1.0;
@@ -398,6 +451,7 @@ export class UnblenderViewport {
         transparent: md.a < 0.99,
         opacity: md.a,
         side: doubleSide ? THREE.DoubleSide : THREE.FrontSide,
+        vertexColors: hasVc && Boolean(md.vc),
         map: bindTex(md.t, uvs),
         roughnessMap: bindTex(md.rt, uvs),
         metalnessMap: bindTex(md.mt, uvs),
@@ -412,11 +466,11 @@ export class UnblenderViewport {
     };
 
     const matCache = new Map<string, THREE.MeshStandardMaterial>();
-    const getMat = (idx: number, doubleSide: boolean) => {
-      const k = `${idx}:${doubleSide ? 1 : 0}`;
+    const getMat = (idx: number, doubleSide: boolean, hasVc: boolean) => {
+      const k = `${idx}:${doubleSide ? 1 : 0}:${hasVc ? 1 : 0}`;
       let m = matCache.get(k);
       if (!m) {
-        m = makeMat(hdr.materials[idx], doubleSide);
+        m = makeMat(hdr.materials[idx], doubleSide, hasVc);
         matCache.set(k, m);
       }
       return m;
@@ -434,6 +488,11 @@ export class UnblenderViewport {
       if (dm.uo !== undefined) {
         const uv = new Float32Array(ab, dataBase + dm.uo, dm.nv * 2);
         geo.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+      }
+      const hasVc = dm.co !== undefined;
+      if (hasVc) {
+        const col = new Float32Array(ab, dataBase + dm.co!, dm.nv * 3);
+        geo.setAttribute("color", new THREE.BufferAttribute(col, 3));
       }
       if (dm.idx && dm.io !== undefined) {
         const idx = new Uint32Array(ab, dataBase + dm.io, dm.nt * 3);
@@ -492,10 +551,11 @@ export class UnblenderViewport {
       const doubleSide = tmpM.determinant() < 0;
       const mat =
         dm.ms.length > 1
-          ? dm.ms.map((mi) => getMat(mi, doubleSide))
-          : getMat(dm.ms[0], doubleSide);
+          ? dm.ms.map((mi) => getMat(mi, doubleSide, hasVc))
+          : getMat(dm.ms[0], doubleSide, hasVc);
       const mesh = new THREE.Mesh(geo, mat);
       mesh.name = dm.n;
+      if (dm.p) mesh.userData.rootName = dm.p;
       mesh.matrixAutoUpdate = false;
       mesh.matrix.copy(tmpM);
       mesh.castShadow = true;
@@ -507,6 +567,7 @@ export class UnblenderViewport {
     this.scene.add(root);
     root.updateMatrixWorld(true);
     this.applyLights(meta.lights);
+    this.applyWorldBg(meta.world_bg);
 
     if (meta.cuts && meta.cuts.length > 0) {
       this.setView({ cut: meta.cuts[0].name, frame: meta.cuts[0].start_frame });
@@ -553,6 +614,7 @@ export class UnblenderViewport {
     });
 
     this.applyLights(meta.lights);
+    this.applyWorldBg(meta.world_bg);
     if (meta.cuts && meta.cuts.length > 0) {
       this.setView({ cut: meta.cuts[0].name, frame: meta.cuts[0].start_frame });
     } else {
@@ -564,6 +626,7 @@ export class UnblenderViewport {
     this.meta = meta;
     await this.applyHdri(meta.hdri ?? null);
     this.applyLights(meta.lights);
+    this.applyWorldBg(meta.world_bg);
     const cuts = meta.cuts || [];
     if (cuts.length > 0) {
       const keep = this.activeCut ? cuts.find((c) => c.name === this.activeCut) : null;
@@ -581,6 +644,7 @@ export class UnblenderViewport {
 
   resetToStarter(): void {
     this.disposeRoot();
+    this.clearTexCache();
     this.meta = {};
     this.playing = false;
     this.activeCut = null;
@@ -629,20 +693,46 @@ export class UnblenderViewport {
     return this.activeCut;
   }
 
+  private getFocusSphere(focus?: string): { sphere: THREE.Sphere; found: boolean } {
+    const q = (focus || "").trim().toLowerCase();
+    if (q && this.rootGroup) {
+      const exact: THREE.Mesh[] = [];
+      const partial: THREE.Mesh[] = [];
+      this.rootGroup.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (!m.isMesh) return;
+        const n = m.name.toLowerCase();
+        const rn = String(m.userData?.rootName || "").toLowerCase();
+        if (n === q || rn === q) exact.push(m);
+        else if (n.includes(q) || rn.includes(q)) partial.push(m);
+      });
+      const hits = exact.length > 0 ? exact : partial;
+      if (hits.length > 0) {
+        const box = new THREE.Box3();
+        for (const h of hits) box.expandByObject(h);
+        if (!box.isEmpty()) return { sphere: box.getBoundingSphere(new THREE.Sphere()), found: true };
+      }
+      return { sphere: this.getSceneSphere(), found: false };
+    }
+    return { sphere: this.getSceneSphere(), found: true };
+  }
+
   setView(opts: {
     cut?: string;
     view?: "hero" | "front" | "back" | "left" | "right" | "top";
+    focus?: string;
     frame?: number;
     cam_pos?: [number, number, number];
     cam_target?: [number, number, number];
     fov?: number;
-  } = {}): void {
+  } = {}): { focusFound: boolean } {
     const frame = opts.frame ?? 1;
     this.currentFrame = frame;
     const fps = this.meta.fps || 24;
     if (this.mixer) this.mixer.setTime((frame - 1) / fps);
 
     const cuts = this.meta.cuts || [];
+    let focusFound = true;
     if (opts.cam_pos && opts.cam_target) {
       this.activeCut = null;
       this.camera.fov = opts.fov ?? 40;
@@ -650,7 +740,7 @@ export class UnblenderViewport {
       this.camera.position.copy(this.bl2three(opts.cam_pos));
       this.controls.target.copy(this.bl2three(opts.cam_target));
       this.controls.update();
-    } else if (opts.cut) {
+    } else if (opts.cut && !opts.focus) {
       const c = cuts.find((x) => x.name === opts.cut) || cuts[Number(opts.cut) - 1];
       if (c) {
         this.activeCut = c.name;
@@ -658,14 +748,16 @@ export class UnblenderViewport {
       }
     } else {
       this.activeCut = null;
-      const sphere = this.getSceneSphere();
-      const center = sphere.center;
+      const fs = this.getFocusSphere(opts.focus);
+      focusFound = fs.found;
+      const center = fs.sphere.center;
       const fov = 38;
       this.camera.fov = fov;
       this.camera.updateProjectionMatrix();
       const halfFov = THREE.MathUtils.degToRad(fov * 0.5);
       const minAspect = Math.min(1, this.camera.aspect || 1);
-      const dist = (Math.max(0.25, sphere.radius) / Math.sin(halfFov * minAspect)) * 1.12;
+      const minR = opts.focus && focusFound ? 0.05 : 0.25;
+      const dist = (Math.max(minR, fs.sphere.radius) / Math.sin(halfFov * minAspect)) * (opts.focus ? 1.05 : 1.12);
       const v = opts.view || "hero";
       if (v === "front") this.camera.position.set(center.x, center.y + dist * 0.12, center.z + dist);
       else if (v === "back") this.camera.position.set(center.x, center.y + dist * 0.12, center.z - dist);
@@ -677,6 +769,69 @@ export class UnblenderViewport {
       this.controls.update();
     }
     this.renderer.render(this.scene, this.camera);
+    return { focusFound };
+  }
+
+  snapshotContactSheet(
+    views: string[],
+    opts?: { focus?: string; frame?: number; maxWidth?: number; quality?: number }
+  ): { dataUrl: string; focusFound: boolean } {
+    const list = views.slice(0, 6);
+    const cols = list.length <= 2 ? list.length : list.length <= 4 ? 2 : 3;
+    const rows = Math.ceil(list.length / cols);
+    const maxW = opts?.maxWidth ?? 960;
+    const src = this.renderer.domElement;
+    const aspect = src.height > 0 ? src.width / src.height : 16 / 10;
+    const tileW = Math.max(160, Math.floor(maxW / cols));
+    const tileH = Math.max(100, Math.round(tileW / aspect));
+
+    const out = document.createElement("canvas");
+    out.width = tileW * cols;
+    out.height = tileH * rows;
+    const ctx = out.getContext("2d")!;
+    ctx.fillStyle = "#0e1014";
+    ctx.fillRect(0, 0, out.width, out.height);
+
+    const prevPos = this.camera.position.clone();
+    const prevTarget = this.controls.target.clone();
+    const prevFov = this.camera.fov;
+    const prevCut = this.activeCut;
+    const presets = new Set(["hero", "front", "back", "left", "right", "top"]);
+    let focusFound = true;
+
+    try {
+      for (let i = 0; i < list.length; i++) {
+        const label = list[i];
+        const low = label.toLowerCase();
+        const r = presets.has(low)
+          ? this.setView({ view: low as "hero" | "front" | "back" | "left" | "right" | "top", focus: opts?.focus, frame: opts?.frame })
+          : this.setView({ cut: label, focus: opts?.focus, frame: opts?.frame });
+        if (!r.focusFound) focusFound = false;
+        const x = (i % cols) * tileW;
+        const y = Math.floor(i / cols) * tileH;
+        ctx.drawImage(src, x, y, tileW, tileH);
+        ctx.strokeStyle = "rgba(255,255,255,0.16)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x + 0.5, y + 0.5, tileW - 1, tileH - 1);
+        const tag = opts?.focus && focusFound ? `${opts.focus} · ${label}` : label;
+        ctx.font = "600 12px -apple-system, BlinkMacSystemFont, sans-serif";
+        const tw = ctx.measureText(tag).width;
+        ctx.fillStyle = "rgba(15, 17, 22, 0.78)";
+        ctx.fillRect(x + 8, y + 8, tw + 14, 22);
+        ctx.fillStyle = "#eceef2";
+        ctx.fillText(tag, x + 15, y + 23);
+      }
+    } finally {
+      this.camera.fov = prevFov;
+      this.camera.updateProjectionMatrix();
+      this.camera.position.copy(prevPos);
+      this.controls.target.copy(prevTarget);
+      this.activeCut = prevCut;
+      this.controls.update();
+      this.renderer.render(this.scene, this.camera);
+    }
+
+    return { dataUrl: out.toDataURL("image/jpeg", opts?.quality ?? 0.82), focusFound };
   }
 
   snapshotDataUrl(opts?: { maxWidth?: number; quality?: number }): string {

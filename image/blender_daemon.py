@@ -1,5 +1,6 @@
-import bpy, bmesh, math, os, sys, json, time, io, socket, struct, contextlib, traceback
+import bpy, bmesh, math, os, sys, json, time, io, socket, struct, contextlib, traceback, hashlib, uuid
 from mathutils import Vector, Euler, Matrix
+from mathutils.bvhtree import BVHTree
 
 SOCK_PATH = "/tmp/unblender.sock"
 os.makedirs("/work/assets", exist_ok=True)
@@ -16,6 +17,8 @@ except Exception as e:
     print("[daemon] glTF pre-import note:", e, flush=True)
 
 STATE = {
+    "scene_id": uuid.uuid4().hex[:8],
+    "revision": 0,
     "cuts": [],
     "hdri": None,
     "undo_idx": 0,
@@ -61,6 +64,7 @@ class UnblenderHelpers:
         bpy.context.scene.render.fps = 24
         bpy.context.scene.frame_start = 1
         bpy.context.scene.frame_end = 96
+        STATE["scene_id"] = uuid.uuid4().hex[:8]
         STATE["cuts"] = []
         STATE["hdri"] = None
 
@@ -315,6 +319,60 @@ class UnblenderHelpers:
             obj.data.materials.append(material)
         return obj
 
+    def measure(self, name_a, name_b):
+        """Measure world-space gap/overlap and exact mesh intersection between two objects (or asset wrappers)."""
+        oa = bpy.data.objects.get(name_a)
+        ob = bpy.data.objects.get(name_b)
+        if not oa:
+            raise ValueError(f"Object not found: {name_a}")
+        if not ob:
+            raise ValueError(f"Object not found: {name_b}")
+        bpy.context.view_layer.update()
+        deps = bpy.context.evaluated_depsgraph_get()
+        ma = _visible_meshes(_all_descendants(oa))
+        mb = _visible_meshes(_all_descendants(ob))
+        if not ma or not mb:
+            raise ValueError(f"Both '{name_a}' and '{name_b}' must contain at least one visible mesh.")
+        mna, mxa = _world_bbox(ma, deps)
+        mnb, mxb = _world_bbox(mb, deps)
+        dx = max(0.0, max(mnb.x - mxa.x, mna.x - mxb.x))
+        dy = max(0.0, max(mnb.y - mxa.y, mna.y - mxb.y))
+        dz = max(0.0, max(mnb.z - mxa.z, mna.z - mxb.z))
+        bbox_gap = math.sqrt(dx * dx + dy * dy + dz * dz)
+
+        def build_bvh(meshes):
+            verts, polys = [], []
+            for m in meshes:
+                eo = m.evaluated_get(deps)
+                me = eo.to_mesh()
+                try:
+                    me.calc_loop_triangles()
+                    base_i = len(verts)
+                    mw = eo.matrix_world
+                    for v in me.vertices:
+                        verts.append(mw @ v.co)
+                    for tri in me.loop_triangles:
+                        polys.append((base_i + tri.vertices[0], base_i + tri.vertices[1], base_i + tri.vertices[2]))
+                finally:
+                    eo.to_mesh_clear()
+            return BVHTree.FromPolygons(verts, polys)
+
+        ba = build_bvh(ma)
+        bb = build_bvh(mb)
+        overlaps = len(ba.overlap(bb)) > 0
+        min_dist = 0.0 if overlaps else bbox_gap
+        res = {
+            "a": name_a,
+            "b": name_b,
+            "overlaps": overlaps,
+            "bbox_gap_m": round(bbox_gap, 4),
+            "min_distance_m": round(min_dist, 4),
+            "a_bounds": [[round(v, 4) for v in mna], [round(v, 4) for v in mxa]],
+            "b_bounds": [[round(v, 4) for v in mnb], [round(v, 4) for v in mxb]],
+        }
+        print(f"[ub.measure] {name_a} <-> {name_b}: overlaps={overlaps}, bbox_gap={res['bbox_gap_m']}m")
+        return res
+
 ub = UnblenderHelpers()
 ub.reset()
 
@@ -350,12 +408,33 @@ def _collect_lights():
         out.append(entry)
     return out
 
+def _collect_world_bg():
+    w = bpy.context.scene.world
+    if not w:
+        return None
+    if w.use_nodes and w.node_tree:
+        for n in w.node_tree.nodes:
+            if n.type == 'BACKGROUND':
+                c = n.inputs.get("Color")
+                s = n.inputs.get("Strength")
+                if c and not c.is_linked and s and not s.is_linked:
+                    return [round(float(c.default_value[0]), 4), round(float(c.default_value[1]), 4), round(float(c.default_value[2]), 4), round(float(s.default_value), 4)]
+    c = getattr(w, "color", None)
+    if c and len(c) >= 3:
+        return [round(float(c[0]), 4), round(float(c[1]), 4), round(float(c[2]), 4), 1.0]
+    return None
+
 def get_scene_summary(include_objects=True):
+    cam = bpy.context.scene.camera
     base = {
+        "scene_id": STATE["scene_id"],
+        "revision": STATE["revision"],
+        "active_camera": cam.name if cam else None,
         "total_meshes": sum(1 for o in bpy.data.objects if o.type in ('MESH', 'CURVE', 'FONT', 'SURFACE', 'META') and not o.hide_viewport),
         "has_animations": len(bpy.data.actions) > 0,
         "cuts": STATE["cuts"],
         "hdri": STATE["hdri"],
+        "world_bg": _collect_world_bg() if not STATE["hdri"] else None,
         "lights": _collect_lights(),
         "frame_range": [bpy.context.scene.frame_start, bpy.context.scene.frame_end],
         "fps": bpy.context.scene.render.fps,
@@ -434,7 +513,40 @@ def _trace_uv_scale(tex_node):
             return [round(float(sc.default_value[0]), 4), round(float(sc.default_value[1]), 4)]
     return [1.0, 1.0]
 
-def export_ubm(out_path="/work/out/scene.ubm"):
+PROCEDURAL_TEX_TYPES = {
+    'TEX_NOISE', 'TEX_VORONOI', 'TEX_WAVE', 'TEX_GRADIENT', 'TEX_MUSGRAVE',
+    'TEX_CHECKER', 'TEX_MAGIC', 'TEX_BRICK', 'TEX_GABOR', 'TEX_WHITE_NOISE',
+}
+
+def _trace_vertex_color_layer(sock, depth=0):
+    if not sock or not sock.is_linked or depth > 4:
+        return None
+    src = sock.links[0].from_node
+    if src.type == 'VERTEX_COLOR':
+        return getattr(src, "layer_name", "") or ""
+    if src.type == 'ATTRIBUTE':
+        return getattr(src, "attribute_name", "") or ""
+    if src.type in ('MIX', 'MIX_RGB', 'SEPARATE_COLOR', 'SEPRGB', 'HUE_SAT', 'BRIGHTCONTRAST', 'GAMMA'):
+        for si in src.inputs:
+            if si.is_linked:
+                found = _trace_vertex_color_layer(si, depth + 1)
+                if found is not None:
+                    return found
+    return None
+
+def _find_procedural_nodes(mat):
+    if not mat or not mat.use_nodes or not mat.node_tree:
+        return []
+    found = sorted({n.type for n in mat.node_tree.nodes if n.type in PROCEDURAL_TEX_TYPES and any(o.is_linked for o in n.outputs)})
+    return found
+
+def _top_ancestor_name(obj):
+    cur = obj
+    while cur.parent is not None:
+        cur = cur.parent
+    return cur.name
+
+def export_ubm(out_path="/work/out/scene.ubm", cached_textures=None):
     """Fast binary mesh preview (UBM1) using C-backed NumPy foreach_get (~40x faster than io_scene_gltf2)."""
     t0 = time.time()
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
@@ -450,8 +562,11 @@ def export_ubm(out_path="/work/out/scene.ubm"):
         # Fallback for asset-library .blend files where collections are hidden from active scene
         objs = [o for o in bpy.data.objects if o.type in geom_types and not o.hide_viewport]
 
+    cached_set = set(cached_textures or ())
     materials = []
     mat_map = {}
+    mat_vc_layer = {}
+    viewport_warnings = []
     textures = []
     tex_map = {}
     chunks = []
@@ -481,9 +596,15 @@ def export_ubm(out_path="/work/out/scene.ubm"):
         if not raw or mime == "application/octet-stream":
             tex_map[key] = -1
             return -1
+        digest = hashlib.blake2b(raw[:4096] + raw[-4096:], digest_size=8).hexdigest()
+        tkey = f"{img.name}:{len(raw)}:{digest}"
+        cache_id = f"{tkey}:{1 if srgb else 0}"
         idx = len(textures)
-        off = push_bytes(raw)
-        textures.append({"mime": mime, "off": off, "len": len(raw), "srgb": bool(srgb)})
+        if cache_id in cached_set:
+            textures.append({"key": tkey, "cached": True, "srgb": bool(srgb)})
+        else:
+            off = push_bytes(raw)
+            textures.append({"key": tkey, "mime": mime, "off": off, "len": len(raw), "srgb": bool(srgb)})
         tex_map[key] = idx
         return idx
 
@@ -503,7 +624,11 @@ def export_ubm(out_path="/work/out/scene.ubm"):
         norm_idx = -1
         norm_scale = 1.0
         uv_scale = [1.0, 1.0]
+        vc_layer = None
         if mat:
+            proc = _find_procedural_nodes(mat)
+            if proc and len(viewport_warnings) < 8:
+                viewport_warnings.append(f"Material '{mat.name}' uses procedural {', '.join(proc)} (renders in Cycles, approximated in viewport).")
             dc = getattr(mat, "diffuse_color", None)
             if dc and len(dc) >= 3:
                 color = [float(dc[0]), float(dc[1]), float(dc[2])]
@@ -524,6 +649,10 @@ def export_ubm(out_path="/work/out/scene.ubm"):
                                         if rgba_b and not rgba_b[0].is_linked:
                                             color = [float(rgba_b[0].default_value[0]), float(rgba_b[0].default_value[1]), float(rgba_b[0].default_value[2])]
                                     uv_scale = _trace_uv_scale(bc_tn)
+                            vc_found = _trace_vertex_color_layer(bc)
+                            if vc_found is not None:
+                                vc_layer = vc_found
+                                color = [1.0, 1.0, 1.0]
                         al = n.inputs.get("Alpha")
                         if al and not al.is_linked:
                             alpha = float(al.default_value)
@@ -583,6 +712,9 @@ def export_ubm(out_path="/work/out/scene.ubm"):
                 md["ns"] = round(norm_scale, 3)
         if uv_scale != [1.0, 1.0]:
             md["uvs"] = uv_scale
+        if vc_layer is not None:
+            md["vc"] = 1
+            mat_vc_layer[idx] = vc_layer
         materials.append(md)
         mat_map[key] = idx
         return idx
@@ -593,7 +725,7 @@ def export_ubm(out_path="/work/out/scene.ubm"):
     for o in objs:
         eo = o.evaluated_get(deps)
         try:
-            me = eo.to_mesh(preserve_all_data_layers=False, depsgraph=deps)
+            me = eo.to_mesh(preserve_all_data_layers=True, depsgraph=deps)
         except Exception:
             continue
         if not me:
@@ -616,6 +748,15 @@ def export_ubm(out_path="/work/out/scene.ubm"):
                 for mi in slot_mats
             )
             uv_layer = me.uv_layers.active if (has_tex and len(me.uv_layers) > 0) else None
+            vc_names = [mat_vc_layer[mi] for mi in slot_mats if mi in mat_vc_layer]
+            col_attr = None
+            if vc_names and hasattr(me, "color_attributes") and len(me.color_attributes) > 0:
+                for vn in vc_names:
+                    if vn and vn in me.color_attributes:
+                        col_attr = me.color_attributes[vn]
+                        break
+                if col_attr is None:
+                    col_attr = me.color_attributes.active_color or me.color_attributes[0]
 
             pos = np.empty(nv * 3, dtype=np.float32)
             me.vertices.foreach_get("co", pos)
@@ -645,8 +786,8 @@ def export_ubm(out_path="/work/out/scene.ubm"):
                 else:
                     slot_mats = [slot_mats[int(midx[0])]]
 
-            if uv_layer is not None:
-                # Non-indexed corner expansion only for textured meshes so UV seams stay crisp
+            need_non_indexed = uv_layer is not None or (col_attr is not None and col_attr.domain == 'CORNER')
+            if need_non_indexed:
                 loops = np.empty(nt * 3, dtype=np.uint32)
                 me.loop_triangles.foreach_get("loops", loops)
                 verts = np.empty(nt * 3, dtype=np.uint32)
@@ -654,12 +795,8 @@ def export_ubm(out_path="/work/out/scene.ubm"):
                 if order is not None:
                     loops = loops.reshape(nt, 3)[order].ravel()
                     verts = verts.reshape(nt, 3)[order].ravel()
-                uv_all = np.empty(len(uv_layer.data) * 2, dtype=np.float32)
-                uv_layer.data.foreach_get("uv", uv_all)
                 pos_exp = np.ascontiguousarray(pos.reshape(nv, 3)[verts], dtype=np.float32)
-                uv_exp = np.ascontiguousarray(uv_all.reshape(-1, 2)[loops], dtype=np.float32)
                 pos_off = push_bytes(pos_exp.tobytes())
-                uv_off = push_bytes(uv_exp.tobytes())
                 entry = {
                     "n": o.name,
                     "nv": nt * 3,
@@ -667,10 +804,21 @@ def export_ubm(out_path="/work/out/scene.ubm"):
                     "idx": False,
                     "flat": flat,
                     "po": pos_off,
-                    "uo": uv_off,
                     "ms": slot_mats,
                     "mw": [round(float(x), 6) for row in eo.matrix_world for x in row],
                 }
+                if uv_layer is not None:
+                    uv_all = np.empty(len(uv_layer.data) * 2, dtype=np.float32)
+                    uv_layer.data.foreach_get("uv", uv_all)
+                    uv_exp = np.ascontiguousarray(uv_all.reshape(-1, 2)[loops], dtype=np.float32)
+                    entry["uo"] = push_bytes(uv_exp.tobytes())
+                if col_attr is not None:
+                    raw_c = np.empty(len(col_attr.data) * 4, dtype=np.float32)
+                    col_attr.data.foreach_get("color", raw_c)
+                    rgb = raw_c.reshape(-1, 4)[:, :3]
+                    sel = loops if col_attr.domain == 'CORNER' else verts
+                    col_exp = np.ascontiguousarray(rgb[sel], dtype=np.float32)
+                    entry["co"] = push_bytes(col_exp.tobytes())
             else:
                 verts = np.empty(nt * 3, dtype=np.uint32)
                 me.loop_triangles.foreach_get("vertices", verts)
@@ -689,6 +837,13 @@ def export_ubm(out_path="/work/out/scene.ubm"):
                     "ms": slot_mats,
                     "mw": [round(float(x), 6) for row in eo.matrix_world for x in row],
                 }
+                if col_attr is not None and col_attr.domain == 'POINT':
+                    raw_c = np.empty(len(col_attr.data) * 4, dtype=np.float32)
+                    col_attr.data.foreach_get("color", raw_c)
+                    rgb = np.ascontiguousarray(raw_c.reshape(-1, 4)[:, :3], dtype=np.float32)
+                    entry["co"] = push_bytes(rgb.tobytes())
+            if o.parent is not None:
+                entry["p"] = _top_ancestor_name(o)
             if groups is not None:
                 entry["g"] = groups
             meta_meshes.append(entry)
@@ -708,7 +863,7 @@ def export_ubm(out_path="/work/out/scene.ubm"):
         for c in chunks:
             f.write(c)
     sz = os.path.getsize(out_path)
-    return round(time.time() - t0, 3), sz, len(meta_meshes), total_v, total_t
+    return round(time.time() - t0, 3), sz, len(meta_meshes), total_v, total_t, viewport_warnings
 
 def save_blend(out_path="/work/out/scene.blend", compress=True):
     t0 = time.time()
@@ -788,8 +943,11 @@ def handle(req):
         return {"ok": True, "scene": get_scene_summary()}
     if op == "export_ubm":
         try:
-            exp_s, sz, nm, tv, tt = export_ubm()
-            return {"ok": True, "export_s": exp_s, "ubm_bytes": sz, "mesh_count": nm, "verts": tv, "tris": tt, "scene": get_scene_summary(include_objects=req.get("include_objects", True))}
+            exp_s, sz, nm, tv, tt, vwarn = export_ubm(cached_textures=req.get("cached_textures"))
+            out = {"ok": True, "export_s": exp_s, "ubm_bytes": sz, "mesh_count": nm, "verts": tv, "tris": tt, "scene": get_scene_summary(include_objects=req.get("include_objects", True))}
+            if vwarn:
+                out["viewport_warnings"] = vwarn
+            return out
         except Exception:
             return {"ok": False, "error": traceback.format_exc()[-3000:]}
     if op == "export_glb":
@@ -815,8 +973,12 @@ def handle(req):
             if os.path.exists(p):
                 bpy.ops.wm.open_mainfile(filepath=p)
                 STATE["dirty_blend"] = True
-                exp_s, sz, nm, tv, tt = export_ubm()
-                return {"ok": True, "export_s": exp_s, "ubm_bytes": sz, "mesh_count": nm, "scene": get_scene_summary()}
+                STATE["revision"] += 1
+                exp_s, sz, nm, tv, tt, vwarn = export_ubm(cached_textures=req.get("cached_textures"))
+                out = {"ok": True, "export_s": exp_s, "ubm_bytes": sz, "mesh_count": nm, "scene": get_scene_summary()}
+                if vwarn:
+                    out["viewport_warnings"] = vwarn
+                return out
         return {"ok": False, "error": "Nothing to undo"}
     if op == "open_blend":
         fp = req.get("filepath", "")
@@ -824,6 +986,8 @@ def handle(req):
             return {"ok": False, "error": f"File not found: {fp}"}
         t0 = time.time()
         try:
+            STATE["scene_id"] = uuid.uuid4().hex[:8]
+            STATE["revision"] += 1
             STATE["cuts"] = []
             STATE["hdri"] = None
             STATE["dirty_blend"] = False
@@ -857,6 +1021,7 @@ def handle(req):
             with contextlib.redirect_stdout(buf):
                 exec(compile(code, "<run_bpy>", "exec"), ns)
             STATE["dirty_blend"] = True
+            STATE["revision"] += 1
         except Exception:
             ok = False
             err = traceback.format_exc()
@@ -865,17 +1030,18 @@ def handle(req):
         ubm_bytes = 0
         glb_bytes = 0
         nm = 0
+        vwarn = []
         if ok and req.get("export", True):
             fmt = req.get("format", "ubm")
             try:
                 if fmt == "glb":
                     exp_s, glb_bytes = export_glb()
                 else:
-                    exp_s, ubm_bytes, nm, _, _ = export_ubm()
+                    exp_s, ubm_bytes, nm, _, _, vwarn = export_ubm(cached_textures=req.get("cached_textures"))
             except Exception:
                 ok = False
                 err = (err + "\n" if err else "") + traceback.format_exc()
-        return {
+        res = {
             "ok": ok,
             "exec_s": exec_s,
             "export_s": exp_s,
@@ -886,6 +1052,9 @@ def handle(req):
             "error": err[-3000:],
             "scene": get_scene_summary(),
         }
+        if vwarn:
+            res["viewport_warnings"] = vwarn
+        return res
     return {"ok": False, "error": f"Unknown op: {op}"}
 
 if os.path.exists(SOCK_PATH):

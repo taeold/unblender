@@ -91,7 +91,7 @@ function showPopover(visible: boolean) {
 }
 
 function revealPopoverAfterBoot() {
-  let dismissed = agentActive;
+  let dismissed = agentActive || Boolean(navigator.webdriver);
   if (!dismissed) {
     try {
       dismissed = sessionStorage.getItem(POPOVER_KEY) === "1";
@@ -277,9 +277,15 @@ async function diagnoseDaemonCrash(): Promise<{ isOom: boolean; detail: string }
 
 async function rpc(payload: Record<string, unknown>): Promise<any> {
   if (!vm) throw new Error("VM not booted");
+  const op = payload.op;
+  const cached =
+    viewportInst && (op === "run_bpy" || op === "export_ubm" || op === "undo")
+      ? viewportInst.getCachedTextureKeys()
+      : undefined;
+  const reqBody = cached && cached.length > 0 ? { ...payload, cached_textures: cached } : payload;
   const res = await vm.exec("/usr/local/bin/unblender-rpc", [], {
     user: "root",
-    input: JSON.stringify(payload) + "\n",
+    input: JSON.stringify(reqBody) + "\n",
     maxBuffer: 16 * 1024 * 1024,
   });
   const txt = (res.stdout || "").trim();
