@@ -27,6 +27,9 @@ const cutSelect = document.getElementById("cut-select") as HTMLSelectElement;
 const btnPlay = document.getElementById("btn-play") as HTMLButtonElement;
 const btnSample = document.getElementById("btn-sample") as HTMLButtonElement;
 const btnOpen = document.getElementById("btn-open") as HTMLButtonElement;
+const downloadWrap = document.getElementById("download-wrap") as HTMLElement;
+const btnDownload = document.getElementById("btn-download") as HTMLButtonElement;
+const downloadMenu = document.getElementById("download-menu") as HTMLElement;
 const btnDlGlb = document.getElementById("btn-dl-glb") as HTMLButtonElement;
 const btnDlBlend = document.getElementById("btn-dl-blend") as HTMLButtonElement;
 const btnReset = document.getElementById("btn-reset") as HTMLButtonElement;
@@ -45,13 +48,26 @@ const overlayText = document.getElementById("overlay-text") as HTMLElement;
 const progressTrack = document.getElementById("progress-track") as HTMLElement;
 const btnRetry = document.getElementById("btn-retry") as HTMLButtonElement;
 
-const viewport = new UnblenderViewport(canvas);
+let viewportInst: UnblenderViewport | null = null;
+function ensureViewport(): UnblenderViewport {
+  return (viewportInst ??= new UnblenderViewport(canvas));
+}
+// Defer WebGL2 context + RoomEnvironment PMREM shader compilation past initial load
+// so DOMContentLoaded/window.load fire immediately (especially on software WebGL).
+const viewport = new Proxy({} as UnblenderViewport, {
+  get(_t, prop) {
+    const inst = ensureViewport();
+    const val = (inst as any)[prop];
+    return typeof val === "function" ? val.bind(inst) : val;
+  },
+});
 let vm: KernelHandle | null = null;
 let bootPromise: Promise<void> = Promise.resolve();
 let hasScene = false;
 let hasAnimations = false;
 let sceneLabel = "Ready";
 let activeMemMiB = SNAP_MEM_MIB;
+let agentActive = false;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -74,10 +90,12 @@ function showPopover(visible: boolean) {
 }
 
 function revealPopoverAfterBoot() {
-  let dismissed = false;
-  try {
-    dismissed = sessionStorage.getItem(POPOVER_KEY) === "1";
-  } catch {}
+  let dismissed = agentActive;
+  if (!dismissed) {
+    try {
+      dismissed = sessionStorage.getItem(POPOVER_KEY) === "1";
+    } catch {}
+  }
   showPopover(!dismissed);
 }
 
@@ -105,13 +123,26 @@ function setStatus(state: "ready" | "busy" | "err", text: string) {
   statusText.textContent = text;
 }
 
+function setDownloadMenuOpen(open: boolean) {
+  downloadMenu.hidden = !open;
+  btnDownload.setAttribute("aria-expanded", String(open));
+}
+
 function setControls(ready: boolean) {
   btnSample.disabled = !ready;
   btnOpen.disabled = !ready;
   const showSceneActions = ready && hasScene;
-  btnDlGlb.hidden = !showSceneActions;
-  btnDlBlend.hidden = !showSceneActions;
+  downloadWrap.hidden = !showSceneActions;
+  if (!showSceneActions) setDownloadMenuOpen(false);
   btnReset.hidden = !showSceneActions;
+}
+
+function syncCutSelect(activeCut: string | null) {
+  if (cutSelect.hidden) return;
+  cutSelect.value =
+    activeCut && Array.from(cutSelect.options).some((o) => o.value === activeCut)
+      ? activeCut
+      : "__orbit__";
 }
 
 function updateCutsUi(meta: SceneMeta, sceneLoaded: boolean, label?: string) {
@@ -354,8 +385,26 @@ btnSample.addEventListener("click", async () => {
   }
 });
 
-btnDlGlb.addEventListener("click", () => void downloadExport("export_glb", "/work/out/scene.glb", "scene.glb", "Exporting…", "Couldn't export file."));
-btnDlBlend.addEventListener("click", () => void downloadExport("save_blend", "/work/out/scene.blend", "scene.blend", "Saving…", "Couldn't save file."));
+btnDownload.addEventListener("click", (e) => {
+  e.stopPropagation();
+  setDownloadMenuOpen(downloadMenu.hidden);
+});
+document.addEventListener("click", (e) => {
+  if (!downloadMenu.hidden && !downloadWrap.contains(e.target as Node)) {
+    setDownloadMenuOpen(false);
+  }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !downloadMenu.hidden) setDownloadMenuOpen(false);
+});
+btnDlGlb.addEventListener("click", () => {
+  setDownloadMenuOpen(false);
+  void downloadExport("export_glb", "/work/out/scene.glb", "scene.glb", "Exporting…", "Couldn't export file.");
+});
+btnDlBlend.addEventListener("click", () => {
+  setDownloadMenuOpen(false);
+  void downloadExport("save_blend", "/work/out/scene.blend", "scene.blend", "Saving…", "Couldn't save file.");
+});
 
 btnOpen.addEventListener("click", () => fileInput.click());
 fileInput.addEventListener("change", async () => {
@@ -429,6 +478,11 @@ const webmcp = registerUnblenderWebMcp({
   readGuestFile,
   viewport,
   onSceneUpdated: updateCutsUi,
+  onViewChanged: syncCutSelect,
+  onAgentActivity: () => {
+    agentActive = true;
+    showPopover(false);
+  },
   setStatus,
   getIdleLabel: () => sceneLabel,
 });
@@ -478,6 +532,7 @@ async function bootColdFallback(preferredMiB: number, reason: string, tTotal0: n
   });
   activeMemMiB = reportedMiB;
   const ver = await startDaemon();
+  ensureViewport();
   overlay.classList.add("hidden");
   sceneLabel = "Ready";
   setStatus("ready", "Ready");
@@ -528,7 +583,10 @@ async function boot(): Promise<void> {
     }
 
     const tryRestore = async (forceReload: boolean) => {
-      const snapData = await fetchSnapshotRaw(forceReload);
+      const snapPromise = fetchSnapshotRaw(forceReload);
+      // Let window.load and the loading overlay flush, then overlap WebGL init with the download.
+      setTimeout(ensureViewport, 50);
+      const snapData = await snapPromise;
       const tDec0 = performance.now();
       const rawBytes = snapData.raw.byteLength;
       const snap = decodeSnapshot(snapData.raw);
@@ -573,6 +631,7 @@ async function boot(): Promise<void> {
 
       const { encoding, wireBytes, fetchMs, rawBytes, decodeMs, restoreMs } = restored;
       activeMemMiB = SNAP_MEM_MIB;
+      ensureViewport();
       overlay.classList.add("hidden");
       sceneLabel = "Ready";
       setStatus("ready", "Ready");
@@ -616,7 +675,15 @@ async function boot(): Promise<void> {
 }
 
 function startBoot() {
-  bootPromise = boot();
+  // Assign synchronously so eager WebMCP calls await the real boot, while deferring
+  // the 62 MiB snapshot fetch past window.load so navigation tools don't time out.
+  bootPromise = new Promise<void>((resolve, reject) => {
+    const kick = () => {
+      void boot().then(resolve, reject);
+    };
+    if (document.readyState === "complete") setTimeout(kick, 0);
+    else window.addEventListener("load", () => setTimeout(kick, 0), { once: true });
+  });
 }
 
 btnRetry.addEventListener("click", startBoot);

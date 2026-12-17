@@ -28,13 +28,19 @@
       <div class="pill">
         <button id="btn-sample" class="btn" disabled>Sample</button>
         <button id="btn-open" class="btn" disabled>Open…</button>
-        <button id="btn-dl-glb" class="btn" hidden>Download .glb</button>
-        <button id="btn-dl-blend" class="btn" hidden>Download .blend</button>
+        <div class="menu-wrap" id="download-wrap" hidden>
+          <button id="btn-download" class="btn btn-menu" aria-haspopup="menu" aria-expanded="false" aria-controls="download-menu">
+            <span>Download</span>
+            <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 4.5l3 3 3-3"></path>
+            </svg>
+          </button>
+          <div id="download-menu" class="menu" role="menu" hidden>
+            <button id="btn-dl-glb" class="menu-item" role="menuitem">Download .glb</button>
+            <button id="btn-dl-blend" class="menu-item" role="menuitem">Download .blend</button>
+          </div>
+        </div>
         <button id="btn-reset" class="btn" hidden>Reset</button>
-        <span class="sep">·</span>
-        <a class="credit" href="https://unkernel.dev" target="_blank" rel="noopener">powered by unkernel</a>
-        <span class="sep">·</span>
-        <a class="credit" href="/licenses.txt" target="_blank" rel="noopener">Licenses</a>
       </div>
     </div>
 
@@ -65,6 +71,12 @@
     <button id="btn-agent-info" class="pill corner-pill" hidden>
       <span>Ask an agent</span>
     </button>
+
+    <div class="pill corner-credit">
+      <a class="credit" href="https://unkernel.dev" target="_blank" rel="noopener">powered by unkernel</a>
+      <span class="sep">·</span>
+      <a class="credit" href="/licenses.txt" target="_blank" rel="noopener">Licenses</a>
+    </div>
 
     <div id="overlay" class="overlay">
       <div class="overlay-card">

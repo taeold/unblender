@@ -131,6 +131,7 @@ export class UnblenderViewport {
     if (!hdri) {
       this.scene.environment = this.defaultEnv;
       this.scene.background = new THREE.Color(0x23262d);
+      this.grid.visible = true;
       this.loadedHdriId = null;
       return;
     }
@@ -147,6 +148,7 @@ export class UnblenderViewport {
           this.scene.environmentIntensity = 1.0;
           this.scene.background = tex;
           this.scene.backgroundBlurriness = hdri.bg_blur ?? 0.04;
+          this.grid.visible = false;
           this.loadedHdriId = hdri.id;
           resolve();
         },
@@ -399,6 +401,7 @@ export class UnblenderViewport {
     this.activeCut = null;
     this.scene.environment = this.defaultEnv;
     this.scene.background = new THREE.Color(0x23262d);
+    this.grid.visible = true;
     this.loadedHdriId = null;
     this.starterCube.visible = true;
     this.camera.fov = 40;
@@ -436,6 +439,10 @@ export class UnblenderViewport {
     this.controls.update();
   }
 
+  getActiveCut(): string | null {
+    return this.activeCut;
+  }
+
   setView(opts: {
     cut?: string;
     view?: "hero" | "front" | "back" | "left" | "right" | "top";
@@ -451,6 +458,7 @@ export class UnblenderViewport {
 
     const cuts = this.meta.cuts || [];
     if (opts.cam_pos && opts.cam_target) {
+      this.activeCut = null;
       this.camera.fov = opts.fov ?? 40;
       this.camera.updateProjectionMatrix();
       this.camera.position.copy(this.bl2three(opts.cam_pos));
@@ -485,8 +493,22 @@ export class UnblenderViewport {
     this.renderer.render(this.scene, this.camera);
   }
 
-  snapshotDataUrl(): string {
+  snapshotDataUrl(opts?: { maxWidth?: number; quality?: number }): string {
     this.renderer.render(this.scene, this.camera);
-    return this.renderer.domElement.toDataURL("image/png");
+    const src = this.renderer.domElement;
+    const maxW = opts?.maxWidth;
+    const quality = opts?.quality;
+    if (maxW && src.width > maxW) {
+      const scale = maxW / src.width;
+      const tmp = document.createElement("canvas");
+      tmp.width = Math.round(src.width * scale);
+      tmp.height = Math.max(1, Math.round(src.height * scale));
+      const ctx = tmp.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(src, 0, 0, tmp.width, tmp.height);
+        return quality !== undefined ? tmp.toDataURL("image/jpeg", quality) : tmp.toDataURL("image/png");
+      }
+    }
+    return quality !== undefined ? src.toDataURL("image/jpeg", quality) : src.toDataURL("image/png");
   }
 }

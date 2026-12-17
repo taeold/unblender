@@ -8,6 +8,8 @@ export interface UnblenderBridge {
   readGuestFile: (guestPath: string) => Promise<Uint8Array>;
   viewport: UnblenderViewport;
   onSceneUpdated: (meta: SceneMeta, hasScene: boolean, label?: string) => void;
+  onViewChanged: (activeCut: string | null) => void;
+  onAgentActivity: () => void;
   setStatus: (state: "ready" | "busy" | "err", text: string) => void;
   getIdleLabel: () => string;
 }
@@ -43,7 +45,7 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
     },
     {
       name: "search_assets",
-      description: "Search Poly Haven CC0 3D models and HDRIs.",
+      description: "Search Poly Haven CC0 3D models and HDRIs. Returns count: 0 when nothing matches; model dimensions are in meters (dims_m).",
       inputSchema: {
         type: "object",
         properties: {
@@ -60,7 +62,8 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
     },
     {
       name: "import_asset",
-      description: "Download a Poly Haven 1k PBR model or HDRI into /work/assets/<id>/ inside Blender.",
+      description:
+        "Stage a Poly Haven 1k PBR model or HDRI into Blender (required BEFORE calling ub.import_asset(id) or ub.set_hdri(id) inside run_bpy).",
       inputSchema: {
         type: "object",
         properties: { id: { type: "string" } },
@@ -98,7 +101,7 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
     {
       name: "run_bpy",
       description:
-        "Execute Python bpy code inside the live warm Blender 4.3 daemon (preloaded: bpy, bmesh, np, ub helpers: ub.reset, ub.import_asset, ub.add_cut, ub.set_hdri, ub.make_material, ub.add_box). Streams a fast binary mesh preview to the WebGL viewport automatically.",
+        "Execute Python bpy code in the warm Blender 4.3 daemon (preloaded: bpy, bmesh, np, ub). Two-step assets: call import_asset(id) first, then ub.import_asset(...) or ub.set_hdri(...). Helpers (meters): ub.reset(), ub.import_asset(asset_id, name=None, location=(0,0,0), rotation_deg=(0,0,0), target_height=None, scale=1.0), ub.add_cut(name, location, target, lens_mm=35, start_frame=1, end_frame=48), ub.set_hdri(asset_id, exposure=1.0, bg_blur=0.04), ub.make_material(name, color=(0.8,0.8,0.8), rough=0.45, metal=0.0, emit_col=None, emit_str=0.0), ub.add_box(name, size, location, rotation_deg=(0,0,0), bevel=0.005, material=None). Streams a binary mesh preview to the viewport automatically.",
       inputSchema: {
         type: "object",
         properties: {
@@ -130,7 +133,8 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
     },
     {
       name: "snapshot_view",
-      description: "Move the viewport camera to a named cut or preset angle and capture a PNG screenshot.",
+      description:
+        "Move the viewport camera to a named cut or preset angle and return a compact JPEG preview (max 960px wide). Use take_screenshot instead if you need a full-resolution PNG saved to a file.",
       inputSchema: {
         type: "object",
         properties: {
@@ -141,8 +145,9 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
       },
       execute: async (args: { cut?: string; view?: "hero" | "front" | "back" | "left" | "right" | "top"; frame?: number }) => {
         bridge.viewport.setView(args || {});
-        const dataUrl = bridge.viewport.snapshotDataUrl();
-        return { ok: true, mimeType: "image/png", dataUrl };
+        bridge.onViewChanged(bridge.viewport.getActiveCut());
+        const dataUrl = bridge.viewport.snapshotDataUrl({ maxWidth: 960, quality: 0.82 });
+        return { ok: true, mimeType: "image/jpeg", dataUrl };
       },
     },
     {
@@ -168,10 +173,11 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
           description: t.description,
           inputSchema: t.inputSchema,
           execute: async (input: any) => {
+            bridge.onAgentActivity();
             const out: any = await t.execute(input || {});
             if (t.name === "snapshot_view" && typeof out?.dataUrl === "string") {
-              const base64 = out.dataUrl.replace(/^data:image\/png;base64,/, "");
-              return { content: [{ type: "image", data: base64, mimeType: "image/png" }] };
+              const base64 = out.dataUrl.replace(/^data:image\/[a-z]+;base64,/, "");
+              return { content: [{ type: "image", data: base64, mimeType: out.mimeType || "image/jpeg" }] };
             }
             return { content: [{ type: "text", text: JSON.stringify(out) }] };
           },

@@ -3,7 +3,7 @@ export interface AssetSearchResult {
   name: string;
   type: "model" | "hdri";
   tags: string[];
-  dims?: number[];
+  dims_m?: number[];
 }
 
 export interface DownloadedAsset {
@@ -31,24 +31,52 @@ async function getHdris(): Promise<Record<string, any>> {
   return hdrisCache!;
 }
 
+function tokenize(s: string): string[] {
+  return (s || "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function matchesToken(tokens: string[], w: string): boolean {
+  const stem = w.length > 3 && w.endsWith("s") ? w.slice(0, -1) : w;
+  for (const t of tokens) {
+    if (t === w || t === stem || t === `${stem}s` || t === `${stem}es`) return true;
+    if (w.length >= 4 && t.startsWith(w)) return true;
+  }
+  return false;
+}
+
+function toDimsMeters(dims: unknown): number[] | undefined {
+  if (!Array.isArray(dims) || dims.length === 0) return undefined;
+  return dims.map((n) => Number((Number(n) / 1000).toFixed(3)));
+}
+
 export async function searchAssets(
   query: string,
   type: "all" | "models" | "hdris" = "all",
   limit = 12
 ): Promise<AssetSearchResult[]> {
-  const words = (query || "").toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const words = tokenize(query);
   const scored: Array<AssetSearchResult & { score: number }> = [];
 
   const scoreItem = (id: string, name: string, tags: string[] = [], cats: string[] = []) => {
     if (words.length === 0) return 1;
-    const hay = `${id} ${name} ${tags.join(" ")} ${cats.join(" ")}`.toLowerCase();
+    const idT = tokenize(id);
+    const nameT = tokenize(name);
+    const tagT = tags.flatMap(tokenize);
+    // Ignore `collection:*` categories so e.g. "mug" never matches "collection: smugglers_cove".
+    const catT = cats.filter((c) => !c.toLowerCase().startsWith("collection:")).flatMap(tokenize);
     let sc = 0;
+    let matched = 0;
     for (const w of words) {
-      if (id.toLowerCase().includes(w)) sc += 5;
-      else if (name.toLowerCase().includes(w)) sc += 4;
-      else if (tags.some((t) => t.toLowerCase().includes(w))) sc += 3;
-      else if (hay.includes(w)) sc += 2;
+      if (matchesToken(idT, w)) { sc += 5; matched++; }
+      else if (matchesToken(nameT, w)) { sc += 4; matched++; }
+      else if (matchesToken(tagT, w)) { sc += 3; matched++; }
+      else if (matchesToken(catT, w)) { sc += 2; matched++; }
     }
+    if (words.length > 1 && matched === words.length) sc += 4;
     return sc;
   };
 
@@ -59,7 +87,16 @@ export async function searchAssets(
   if (models) {
     for (const [id, v] of Object.entries(models)) {
       const sc = scoreItem(id, v.name || id, v.tags, v.categories);
-      if (sc > 0) scored.push({ score: sc, id, name: v.name || id, type: "model", tags: (v.tags || []).slice(0, 6), dims: v.dimensions });
+      if (sc > 0) {
+        scored.push({
+          score: sc,
+          id,
+          name: v.name || id,
+          type: "model",
+          tags: (v.tags || []).slice(0, 6),
+          dims_m: toDimsMeters(v.dimensions),
+        });
+      }
     }
   }
   if (hdris) {
