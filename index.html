@@ -45,6 +45,31 @@
       </div>
     </div>
 
+    <aside id="activity-panel" class="activity-panel" aria-label="Agent activity" hidden>
+      <button
+        id="activity-toggle"
+        class="activity-head"
+        type="button"
+        aria-expanded="true"
+        aria-controls="activity-body"
+      >
+        <span class="activity-head-left">
+          <span id="activity-head-icon" class="activity-head-icon" aria-hidden="true"></span>
+          <span class="activity-title">Activity</span>
+          <span class="sep" aria-hidden="true">·</span>
+          <span id="activity-count" class="activity-count">0</span>
+        </span>
+        <svg class="activity-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 4.5l3 3 3-3"></path>
+        </svg>
+      </button>
+      <div id="activity-body" class="activity-body">
+        <div class="activity-body-inner">
+          <ol id="activity-list" class="activity-list" aria-live="polite" aria-relevant="additions"></ol>
+        </div>
+      </div>
+    </aside>
+
     <input id="file-input" type="file" accept=".blend,.glb,.gltf" hidden />
 
     <aside id="agent-popover" class="popover" role="dialog" aria-label="Use with an AI agent" hidden>

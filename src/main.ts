@@ -1,5 +1,6 @@
 import "./style.css";
 import { autoMemoryMiB, createKernel, decodeSnapshot, type KernelHandle } from "unkernel/web";
+import { createActivityPanel } from "./activity";
 import { UnblenderViewport, type SceneMeta } from "./viewport";
 import { registerUnblenderWebMcp } from "./webmcp";
 import pinnedSnapshot from "./snapshot.json";
@@ -49,6 +50,21 @@ const copyLabel = document.getElementById("copy-label") as HTMLElement;
 const btnAgentInfo = document.getElementById("btn-agent-info") as HTMLButtonElement;
 
 const overlay = document.getElementById("overlay") as HTMLElement;
+const hudTop = document.querySelector(".hud-top") as HTMLElement | null;
+const activityPanelEl = document.getElementById("activity-panel") as HTMLElement;
+const activityPanel = createActivityPanel({
+  panel: activityPanelEl,
+  toggle: document.getElementById("activity-toggle") as HTMLButtonElement,
+  headIcon: document.getElementById("activity-head-icon") as HTMLElement,
+  count: document.getElementById("activity-count") as HTMLElement,
+  list: document.getElementById("activity-list") as HTMLOListElement,
+});
+if (hudTop && typeof ResizeObserver === "function") {
+  new ResizeObserver(() => {
+    const rect = hudTop.getBoundingClientRect();
+    if (rect.height > 0) activityPanelEl.style.setProperty("--activity-top", `${Math.ceil(rect.bottom + 8)}px`);
+  }).observe(hudTop);
+}
 const overlayTitle = document.getElementById("overlay-title") as HTMLElement;
 const overlayText = document.getElementById("overlay-text") as HTMLElement;
 const progressTrack = document.getElementById("progress-track") as HTMLElement;
@@ -483,6 +499,7 @@ btnReset.addEventListener("click", async () => {
     btnRender.hidden = true;
     renderModal.hidden = true;
     renderStage.replaceChildren();
+    activityPanel.clear();
     updateCutsUi({}, false, "Ready");
     setStatus("ready", "Ready");
   } catch (err) {
@@ -509,6 +526,7 @@ const webmcp = registerUnblenderWebMcp({
     agentActive = true;
     showPopover(false);
   },
+  onToolEvent: (ev) => activityPanel.handleEvent(ev),
   onImageRead: ({ path, dataUrl, mimeType }) => {
     const base = path.split("/").pop() || "render.png";
     const ext = mimeType === "image/jpeg" ? ".jpg" : mimeType === "image/webp" ? ".webp" : ".png";
@@ -599,6 +617,7 @@ async function boot(): Promise<void> {
   setControls(false);
   agentPopover.hidden = true;
   btnAgentInfo.hidden = true;
+  activityPanel.clear();
   overlay.classList.remove("hidden");
   progressTrack.hidden = false;
   btnRetry.hidden = true;

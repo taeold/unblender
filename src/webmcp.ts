@@ -1,3 +1,4 @@
+import type { AgentToolEvent } from "./activity";
 import { fetchAssetFiles, searchAssets } from "./assets";
 import type { SceneMeta, UnblenderViewport } from "./viewport";
 
@@ -33,6 +34,7 @@ export interface UnblenderBridge {
   onSceneUpdated: (meta: SceneMeta, hasScene: boolean, label?: string) => void;
   onViewChanged: (activeCut: string | null) => void;
   onAgentActivity: () => void;
+  onToolEvent?: (ev: AgentToolEvent) => void;
   onImageRead: (img: { path: string; dataUrl: string; mimeType: string }) => void;
   setStatus: (state: "ready" | "busy" | "err", text: string) => void;
   getIdleLabel: () => string;
@@ -40,6 +42,7 @@ export interface UnblenderBridge {
 
 export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
   const imported = new Set<string>();
+  let nextEventId = 1;
 
   async function applySceneResult(res: any, label?: string): Promise<void> {
     if (res.ubm_bytes > 0) {
@@ -297,8 +300,37 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
           description: t.description,
           inputSchema: t.inputSchema,
           execute: async (input: any) => {
+            const args = input && typeof input === "object" ? input : {};
+            const id = nextEventId++;
+            const t0 = performance.now();
             bridge.onAgentActivity();
-            const out: any = await t.execute(input || {});
+            bridge.onToolEvent?.({ phase: "start", id, tool: t.name, args });
+            let out: any;
+            try {
+              out = await t.execute(args);
+            } catch (err) {
+              bridge.onToolEvent?.({
+                phase: "end",
+                id,
+                tool: t.name,
+                args,
+                ok: false,
+                durationMs: performance.now() - t0,
+                error: err instanceof Error ? err.message : String(err),
+              });
+              throw err;
+            }
+            const ok = !(out && typeof out === "object" && out.ok === false);
+            bridge.onToolEvent?.({
+              phase: "end",
+              id,
+              tool: t.name,
+              args,
+              ok,
+              durationMs: performance.now() - t0,
+              result: out,
+              error: ok ? undefined : String(out?.error || "Failed"),
+            });
             if ((t.name === "snapshot_view" || t.name === "read_image") && typeof out?.dataUrl === "string") {
               const base64 = out.dataUrl.replace(/^data:image\/[a-z0-9.+-]+;base64,/, "");
               const content: Array<Record<string, string>> = [
