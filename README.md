@@ -13,7 +13,7 @@ Exposes 6 tools on `document.modelContext` (`inspect`, `search_assets`, `import_
 **`chrome-devtools` CLI:**
 
 ```bash
-npx -y -p chrome-devtools-mcp chrome-devtools start --categoryExperimentalWebmcp --chromeArg=--enable-features=WebMCP
+npx -y -p chrome-devtools-mcp chrome-devtools start --categoryExperimentalWebmcp
 ```
 
 **`chrome-devtools-mcp` MCP server:**
@@ -26,8 +26,7 @@ npx -y -p chrome-devtools-mcp chrome-devtools start --categoryExperimentalWebmcp
       "args": [
         "-y",
         "chrome-devtools-mcp@latest",
-        "--categoryExperimentalWebmcp",
-        "--chromeArg=--enable-features=WebMCP"
+        "--categoryExperimentalWebmcp"
       ]
     }
   }
