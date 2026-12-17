@@ -30,7 +30,13 @@ html, body {
 }
 
 .brand { font-weight: 700; color: #fff; letter-spacing: -0.02em; }
-.muted { color: #9ea5b4; }
+.muted {
+  color: #9ea5b4;
+  max-width: 380px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .sep { color: rgba(255, 255, 255, 0.22); }
 
 .dot {

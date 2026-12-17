@@ -7,7 +7,7 @@ export interface UnblenderBridge {
   readGuestFile: (guestPath: string) => Promise<Uint8Array>;
   viewport: UnblenderViewport;
   onSceneUpdated: (meta: SceneMeta, hasScene: boolean) => void;
-  setStatus: (state: "ready" | "busy" | "err", text: string) => void;
+  setStatus: (state: "ready" | "busy" | "err", text: string, detail?: string) => void;
 }
 
 export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
@@ -91,18 +91,28 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
         bridge.setStatus("busy", "Running bpy…");
         try {
           const res = await bridge.rpc({ op: "run_bpy", code: args.code, export: args.export !== false });
-          if (res.ok && res.glb_bytes > 0) {
+          if (!res.ok) {
+            const msg = String(res.error || "bpy execution failed").trim();
+            const short = msg.split("\n").pop()?.slice(0, 72) || "bpy error";
+            console.error("[unblender] run_bpy failed:\n" + msg);
+            bridge.setStatus("err", short, msg);
+            return res;
+          }
+          if (res.glb_bytes > 0) {
             const glb = await bridge.readGuestFile("/work/out/scene.glb");
             await bridge.viewport.loadGlb(glb, res.scene || {});
             bridge.onSceneUpdated(res.scene || {}, true);
-          } else if (res.ok && res.scene) {
+          } else if (res.scene) {
             await bridge.viewport.updateMeta(res.scene);
             bridge.onSceneUpdated(res.scene, bridge.viewport.hasLoadedScene());
           }
-          bridge.setStatus("ready", `Blender 4.3 · ${res.exec_s ?? 0}s`);
+          const totalS = Number(((res.exec_s ?? 0) + (res.export_s ?? 0)).toFixed(2));
+          bridge.setStatus("ready", `Blender 4.3 · ${totalS}s`);
           return res;
-        } catch (err) {
-          bridge.setStatus("err", "bpy error");
+        } catch (err: any) {
+          const msg = String(err?.message || err || "bpy error");
+          console.error("[unblender] run_bpy exception:", err);
+          bridge.setStatus("err", msg.slice(0, 72), String(err?.stack || msg));
           throw err;
         }
       },

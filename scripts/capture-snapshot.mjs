@@ -1,74 +1,115 @@
 import fs from "node:fs";
+import { spawn } from "node:child_process";
 import zlib from "node:zlib";
-import { createKernel, encodeSnapshot, openDistroDisk } from "/home/exedev/.gemini/antigravity-cli/scratch/ungimp/node_modules/unkernel/dist/node.mjs";
+import { createKernel, encodeSnapshot } from "../node_modules/unkernel/dist/node.mjs";
 
-const EROFS = process.argv[2] || "http://127.0.0.1:4185/unblender.erofs";
-const EROFS_SHA256 = "7565af45de29b4ce2b39e16d40496c479c685773f3e841f2bfcb9e8e764bbd24";
-const SNAP_OUT = "/home/exedev/.gemini/antigravity-cli/scratch/unblender/data/blender-warm.snap.gz";
-const MEM_MIB = 640;
+const DISTRO_BASE = process.argv[2] || "https://unoci.dev/v0/ghcr.io/taeold/unblender:v1";
+const MEM_MIB = Number(process.argv[3] || "2048");
+const ZRAM = true;
+const DATA_DIR = new URL("../data/", import.meta.url).pathname;
+fs.mkdirSync(DATA_DIR, { recursive: true });
+const SNAP_ZST = `${DATA_DIR}blender-warm.snap.zst`;
+const SNAP_GZ = `${DATA_DIR}blender-warm.snap.gz`;
+const META_OUT = `${DATA_DIR}snapshot-meta.json`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const t0 = Date.now();
 const sec = () => ((Date.now() - t0) / 1000).toFixed(2) + "s";
 
-console.log(`[${sec()}] Cold booting ${EROFS} with sha256=${EROFS_SHA256.slice(0,12)}... (${MEM_MIB} MiB)...`);
-const distroDisk = await openDistroDisk(EROFS, { sha256: EROFS_SHA256 });
+// Resolve immutable digest URL from unoci.dev
+console.log(`[${sec()}] HEAD ${DISTRO_BASE}...`);
+const head = await fetch(DISTRO_BASE, { method: "HEAD" });
+if (!head.ok) {
+  throw new Error(`HEAD ${DISTRO_BASE} failed: HTTP ${head.status} ${head.headers.get("x-unoci-error") || ""}`);
+}
+const digest = (head.headers.get("x-unoci-digest") || "").trim().toLowerCase();
+const etag = head.headers.get("etag") || "";
+const totalBytes = Number(head.headers.get("content-length") || "0");
+const bootUrl = /^sha256:[a-f0-9]{64}$/.test(digest)
+  ? DISTRO_BASE.replace(/:[^/]+$/, `@${digest}`)
+  : DISTRO_BASE;
+console.log(`[${sec()}] Resolved ${bootUrl} (${(totalBytes / 1048576).toFixed(1)} MiB, etag=${etag})`);
+
+console.log(`[${sec()}] Cold booting (${MEM_MIB} MiB, zram=${ZRAM})...`);
 const vm = await createKernel({
-  distro: distroDisk,
+  distro: bootUrl,
   memoryMiB: MEM_MIB,
   cpus: 1,
+  zram: ZRAM,
   net: false,
 });
 console.log(`[${sec()}] Linux booted.`);
 
+// Verify zram swap is active inside guest
+const sw = await vm.exec("sh", ["-c", "cat /proc/swaps; free -m"], { user: "root" });
+console.log(`[${sec()}] Guest memory/swap:\n${sw.stdout.trim()}`);
+
 // Launch detached resident blender-headless daemon listening on /tmp/unblender.sock
-await vm.exec("sh", ["-c", "nohup setsid /usr/local/bin/unblender-start </dev/null >/tmp/daemon.log 2>&1 & sleep 0.2"], { user: "root" });
+await vm.exec(
+  "sh",
+  ["-c", "nohup setsid /usr/local/bin/unblender-start </dev/null >/tmp/daemon.log 2>&1 & sleep 0.2"],
+  { user: "root" }
+);
 console.log(`[${sec()}] Spawned detached unblender-start. Waiting for /tmp/unblender.ready...`);
 
 let ready = false;
-for (let i = 0; i < 120; i++) {
+for (let i = 0; i < 180; i++) {
   await sleep(1000);
-  const chk = await vm.exec("sh", ["-c", "[ -f /tmp/unblender.ready ] && cat /tmp/unblender.ready || true"], { user: "root" });
+  const chk = await vm.exec("sh", ["-c", "[ -f /tmp/unblender.ready ] && cat /tmp/unblender.ready || true"], {
+    user: "root",
+  });
   if (chk.stdout.trim()) {
     const readMiB = ((vm.stats().block?.bytesRead ?? 0) / 1048576).toFixed(1);
     console.log(`[${sec()}] Blender daemon READY (${chk.stdout.trim()}), EROFS read=${readMiB} MiB!`);
     ready = true;
     break;
   }
-  if (i === 20 || i === 45) {
-    const log = await vm.exec("sh", ["-c", "ps -o pid,rss,comm | grep -E 'blender'; tail -n 10 /tmp/daemon.log 2>/dev/null || true"], { user: "root" });
-    console.log(`[${sec()}] progress check:\n${log.stdout}`);
+  if (i === 25 || i === 60 || i === 120) {
+    const log = await vm.exec(
+      "sh",
+      ["-c", "ps -o pid,rss,comm | grep -E 'blender' || true; tail -n 10 /tmp/daemon.log 2>/dev/null || true"],
+      { user: "root" }
+    );
+    console.log(`[${sec()}] progress check:\n${log.stdout.trim()}`);
   }
 }
 
 if (!ready) {
-  const log = await vm.exec("sh", ["-c", "cat /tmp/daemon.log 2>/dev/null || true"], { user: "root" });
+  const log = await vm.exec("sh", ["-c", "cat /tmp/daemon.log 2>/dev/null || true; dmesg | tail -n 15"], { user: "root" });
   console.error("Timed out! Log:\n" + log.stdout);
   await vm.stop();
   process.exit(1);
 }
 
-// Warm-up RPC: run 1 tiny box + glTF export + reset so numpy/io_scene_gltf2 + kwemu JIT are HOT before snapshot!
+// Warm-up RPC: run 1 tiny box + glTF export + reset so numpy/io_scene_gltf2 + kwemu JIT are HOT
 const tWarm = Date.now();
 const warmRes = await vm.exec("/usr/local/bin/unblender-rpc", [], {
   user: "root",
-  input: JSON.stringify({
-    op: "run_bpy",
-    code: `
+  input:
+    JSON.stringify({
+      op: "run_bpy",
+      code: `
 ub.reset()
 m = ub.make_material("WarmMat", color=(0.2, 0.5, 0.9), rough=0.3, metal=0.2)
 ub.add_box("WarmCube", (1, 1, 1), (0, 0, 0.5), material=m)
 `,
-  }) + "\n",
+    }) + "\n",
 });
-console.log(`[${sec()}] Warm-up glTF build+export took ${((Date.now()-tWarm)/1000).toFixed(2)}s: ${warmRes.stdout.slice(0, 220)}`);
+console.log(
+  `[${sec()}] Warm-up glTF build+export took ${((Date.now() - tWarm) / 1000).toFixed(2)}s: ${warmRes.stdout.slice(0, 220)}`
+);
 
-// Reset to clean empty scene, remove temp files, and drop clean EROFS page cache to shrink snapshot!
+// Reset to clean empty scene, remove temp files, and drop clean EROFS page cache to shrink snapshot
 await vm.exec("/usr/local/bin/unblender-rpc", [], {
   user: "root",
   input: JSON.stringify({ op: "run_bpy", code: "ub.reset()", export: false }) + "\n",
 });
-await vm.exec("sh", ["-c", "rm -rf /tmp/ub_undo/* /work/out/*; sync; echo 3 > /proc/sys/vm/drop_caches; free -m; ps -o pid,rss,comm | grep blender"], { user: "root" }).then((r) => console.log("Pre-snap mem (after drop_caches=3):\n" + r.stdout));
+const memRes = await vm.exec(
+  "sh",
+  ["-c", "rm -rf /tmp/ub_undo/* /work/out/* /work/uploads/*; sync; echo 3 > /proc/sys/vm/drop_caches; free -m; ps -o pid,rss,comm | grep blender || true"],
+  { user: "root" }
+);
+console.log("Pre-snap mem (after drop_caches=3):\n" + memRes.stdout.trim());
 
 const bytesBeforeSnap = ((vm.stats().block?.bytesRead ?? 0) / 1048576).toFixed(1);
 console.log(`[${sec()}] Total EROFS bytes paged in during cold boot + warm-up: ${bytesBeforeSnap} MiB`);
@@ -76,8 +117,55 @@ console.log(`[${sec()}] Total EROFS bytes paged in during cold boot + warm-up: $
 console.log(`[${sec()}] Taking snapshot (stop: true)...`);
 const tSnap = Date.now();
 const snap = await vm.snapshot({ stop: true });
+const disks = snap.disks;
 const raw = encodeSnapshot(snap);
+console.log(`[${sec()}] Snapshot encoded in ${Date.now() - tSnap}ms! raw=${(raw.length / 1048576).toFixed(1)} MiB`);
+
+// Compress to .zst (primary) and .gz (fallback) sequentially to keep host RAM low
+console.log(`[${sec()}] Compressing zstd -12 -> ${SNAP_ZST}...`);
+await new Promise((resolve, reject) => {
+  const z = spawn("zstd", ["-12", "-T0", "-f", "-q", "-o", SNAP_ZST], { stdio: ["pipe", "inherit", "inherit"] });
+  z.on("error", reject);
+  z.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`zstd exit ${code}`))));
+  // Write in 16 MiB chunks so we respect backpressure
+  let off = 0;
+  const CHUNK = 16 * 1024 * 1024;
+  function pump() {
+    while (off < raw.length) {
+      const slice = raw.subarray(off, Math.min(off + CHUNK, raw.length));
+      off += slice.length;
+      if (!z.stdin.write(slice)) {
+        z.stdin.once("drain", pump);
+        return;
+      }
+    }
+    z.stdin.end();
+  }
+  pump();
+});
+
+console.log(`[${sec()}] Compressing gzip -6 -> ${SNAP_GZ}...`);
 const gz = zlib.gzipSync(raw, { level: 6 });
-fs.writeFileSync(SNAP_OUT, gz);
-console.log(`[${sec()}] Snapshot saved in ${Date.now()-tSnap}ms! raw=${(raw.length/1048576).toFixed(1)} MiB, gzip=${(gz.length/1048576).toFixed(1)} MiB -> ${SNAP_OUT}`);
-console.log("Snapshot disks:", JSON.stringify(snap.disks));
+fs.writeFileSync(SNAP_GZ, gz);
+
+const zstSize = fs.statSync(SNAP_ZST).size;
+const gzSize = fs.statSync(SNAP_GZ).size;
+const meta = {
+  distroBase: DISTRO_BASE,
+  bootUrl,
+  digest,
+  etag,
+  totalBytes,
+  memoryMiB: MEM_MIB,
+  zram: ZRAM,
+  snapRawBytes: raw.length,
+  snapZstBytes: zstSize,
+  snapGzBytes: gzSize,
+  erofsReadMiB: Number(bytesBeforeSnap),
+  disks,
+  capturedAt: new Date().toISOString(),
+};
+fs.writeFileSync(META_OUT, JSON.stringify(meta, null, 2) + "\n");
+console.log(
+  `[${sec()}] DONE! raw=${(raw.length / 1048576).toFixed(1)} MiB, zst=${(zstSize / 1048576).toFixed(1)} MiB, gz=${(gzSize / 1048576).toFixed(1)} MiB`
+);

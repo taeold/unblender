@@ -1,12 +1,15 @@
 import "./style.css";
-import { createKernel, decodeSnapshot, type KernelHandle } from "unkernel/web";
+import { autoMemoryMiB, createKernel, decodeSnapshot, type KernelHandle } from "unkernel/web";
 import { UnblenderViewport, type SceneMeta } from "./viewport";
 import { registerUnblenderWebMcp } from "./webmcp";
 
-const DISTRO_URL = "/unblender.erofs";
-const EROFS_SHA256 = "7565af45de29b4ce2b39e16d40496c479c685773f3e841f2bfcb9e8e764bbd24";
-const SNAP_URL = "/blender-warm.snap";
-const MEM_MIB = 640;
+const DISTRO_BASE =
+  (import.meta.env.VITE_DISTRO_URL as string | undefined) ||
+  "https://unoci.dev/v0/ghcr.io/taeold/unblender:v1";
+const SNAP_URL =
+  (import.meta.env.VITE_SNAPSHOT_URL as string | undefined) ||
+  "/blender-warm.snap";
+const SNAP_MEM_MIB = 2048;
 
 const canvas = document.getElementById("viewport") as HTMLCanvasElement;
 const subtitleEl = document.getElementById("subtitle") as HTMLElement;
@@ -30,11 +33,17 @@ const errorLog = document.getElementById("error-log") as HTMLPreElement;
 const viewport = new UnblenderViewport(canvas, subtitleEl);
 let vm: KernelHandle | null = null;
 let cachedSnapRaw: Uint8Array | null = null;
+let cachedDistro: { bootUrl: string; totalBytes: number; etag: string } | null = null;
 let hasScene = false;
+let activeMemMiB = SNAP_MEM_MIB;
+let activeBootMode: "snapshot" | "cold-fallback" = "snapshot";
 
-function setStatus(state: "ready" | "busy" | "err", text: string) {
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function setStatus(state: "ready" | "busy" | "err", text: string, detail?: string) {
   statusDot.className = `dot ${state}`;
   statusText.textContent = text;
+  statusText.title = detail || text;
 }
 
 function setProgress(pct: number | "indeterminate") {
@@ -59,7 +68,8 @@ function updateCutsUi(meta: SceneMeta, sceneLoaded: boolean) {
   setControls(Boolean(vm));
   const cuts = meta.cuts || [];
   if (cuts.length > 0) {
-    cutSelect.innerHTML = `<option value="__orbit__">Free Orbit</option>` +
+    cutSelect.innerHTML =
+      `<option value="__orbit__">Free Orbit</option>` +
       cuts.map((c) => `<option value="${c.name}">${c.name} (${c.lens_mm}mm)</option>`).join("");
     cutSelect.value = cuts[0].name;
     cutSelect.hidden = false;
@@ -100,11 +110,56 @@ async function readGuestFile(guestPath: string): Promise<Uint8Array> {
   const res = await vm.exec("cat", [guestPath], {
     user: "root",
     encoding: "buffer",
-    maxBuffer: 128 * 1024 * 1024,
+    maxBuffer: 192 * 1024 * 1024,
   });
   const out = new Uint8Array(res.stdout.byteLength);
   out.set(res.stdout);
   return out;
+}
+
+async function waitForDaemon(onTick?: (elapsedSec: number) => void, timeoutSec = 180): Promise<string> {
+  if (!vm) throw new Error("VM not booted");
+  for (let i = 0; i < timeoutSec; i++) {
+    const chk = await vm.exec("sh", ["-c", "[ -f /tmp/unblender.ready ] && cat /tmp/unblender.ready || true"], {
+      user: "root",
+    });
+    if (chk.stdout.trim()) return chk.stdout.trim();
+    onTick?.(i);
+    await sleep(1000);
+  }
+  const log = await vm.exec("sh", ["-c", "tail -n 20 /tmp/daemon.log 2>/dev/null || true"], { user: "root" });
+  throw new Error(`Blender daemon timed out. ${log.stdout.trim()}`);
+}
+
+async function startDaemon(onTick?: (elapsedSec: number) => void): Promise<string> {
+  if (!vm) throw new Error("VM not booted");
+  await vm.exec(
+    "sh",
+    ["-c", "rm -f /tmp/unblender.ready /tmp/unblender.sock && nohup setsid /usr/local/bin/unblender-start </dev/null >/tmp/daemon.log 2>&1 &"],
+    { user: "root" }
+  );
+  return waitForDaemon(onTick);
+}
+
+async function diagnoseDaemonCrash(): Promise<string> {
+  if (!vm) return "VM stopped";
+  try {
+    const diag = await vm.exec(
+      "sh",
+      [
+        "-c",
+        "dmesg 2>/dev/null | grep -iE 'oom|killed process|out of memory' | tail -n 3; echo '---'; tail -n 8 /tmp/daemon.log 2>/dev/null || true",
+      ],
+      { user: "root" }
+    );
+    const out = diag.stdout.trim();
+    if (/oom|killed process|out of memory/i.test(out)) {
+      return `Blender ran out of memory (${activeMemMiB} MiB + zram)`;
+    }
+    return out.replace(/\s+/g, " ").slice(0, 140) || "Blender daemon crashed";
+  } catch {
+    return "Blender daemon disconnected";
+  }
 }
 
 async function rpc(payload: Record<string, unknown>): Promise<any> {
@@ -115,7 +170,16 @@ async function rpc(payload: Record<string, unknown>): Promise<any> {
     maxBuffer: 16 * 1024 * 1024,
   });
   const txt = (res.stdout || "").trim();
-  if (!txt) throw new Error(`Empty RPC reply (exit=${res.exitCode}): ${res.stderr}`);
+  if (!txt) {
+    const reason = await diagnoseDaemonCrash();
+    console.error("[unblender] Empty RPC reply:", { exitCode: res.exitCode, stderr: res.stderr, reason });
+    // Auto-restart daemon in background so user doesn't have to reload the page
+    setStatus("busy", `${reason} - restarting…`, reason);
+    void startDaemon()
+      .then((ver) => setStatus("ready", `Blender ${ver} · Restarted (scene reset)`))
+      .catch((e) => setStatus("err", "Restart failed - click Retry", String(e)));
+    throw new Error(reason);
+  }
   return JSON.parse(txt);
 }
 
@@ -140,24 +204,58 @@ fileInput.addEventListener("change", async () => {
   const f = fileInput.files?.[0];
   fileInput.value = "";
   if (!f || !vm) return;
-  const bytes = new Uint8Array(await f.arrayBuffer());
   const safe = f.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-  setStatus("busy", `Opening ${safe}…`);
-  await writeGuestFile(`/work/${safe}`, bytes);
-  if (safe.endsWith(".blend")) {
-    await webmcp.run_bpy({ code: `bpy.ops.wm.open_mainfile(filepath="/work/${safe}")` });
-  } else {
-    await webmcp.run_bpy({ code: `ub.reset()\nbpy.ops.import_scene.gltf(filepath="/work/${safe}")` });
+  const lower = safe.toLowerCase();
+  if (lower.endsWith(".zip")) {
+    setStatus("err", "Unzip first and open a .blend or .glb file");
+    return;
+  }
+  try {
+    setStatus("busy", `Opening ${safe} (${(f.size / 1048576).toFixed(1)} MB)…`);
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    // Clear previous uploads so old .blend files don't accumulate in guest RAM/tmpfs
+    await vm.exec("sh", ["-c", "rm -rf /work/uploads/* && mkdir -p /work/uploads"], { user: "root" });
+    const guestPath = `/work/uploads/${safe}`;
+    await writeGuestFile(guestPath, bytes);
+    if (lower.endsWith(".blend")) {
+      const res = await rpc({ op: "open_blend", filepath: guestPath });
+      if (!res.ok) {
+        const msg = String(res.error || "Failed to open .blend").trim();
+        console.error("[unblender] open_blend failed:\n" + msg);
+        setStatus("err", msg.split("\n").pop()?.slice(0, 72) || "Open failed", msg);
+        return;
+      }
+      if (res.glb_bytes > 0) {
+        const glb = await readGuestFile("/work/out/scene.glb");
+        await viewport.loadGlb(glb, res.scene || {});
+        updateCutsUi(res.scene || {}, true);
+        const totalS = Number(((res.exec_s ?? 0) + (res.export_s ?? 0)).toFixed(2));
+        setStatus("ready", `Opened ${safe} · ${totalS}s`);
+      } else {
+        setStatus("err", "No exportable meshes in .blend");
+      }
+    } else if (lower.endsWith(".glb") || lower.endsWith(".gltf")) {
+      await webmcp.run_bpy({ code: `ub.reset()\nbpy.ops.import_scene.gltf(filepath="${guestPath}")` });
+    } else {
+      setStatus("err", `Unsupported file: ${safe} (use .blend or .glb)`);
+    }
+  } catch (err: any) {
+    const msg = String(err?.message || err || "Open failed");
+    console.error("[unblender] file open error:", err);
+    if (!statusText.textContent?.includes("restarting")) {
+      setStatus("err", msg.slice(0, 72), String(err?.stack || msg));
+    }
   }
 });
 
 btnReset.addEventListener("click", async () => {
   if (!vm) return;
   setStatus("busy", "Resetting…");
+  await vm.exec("sh", ["-c", "rm -rf /work/uploads/* /work/out/* /tmp/ub_undo/*"], { user: "root" });
   await rpc({ op: "run_bpy", code: "ub.reset()", export: false });
   viewport.resetToStarter();
   updateCutsUi({}, false);
-  setStatus("ready", "Blender 4.3 · Ready");
+  setStatus("ready", `Blender 4.3 · ${activeMemMiB} MiB`);
 });
 
 const webmcp = registerUnblenderWebMcp({
@@ -168,6 +266,22 @@ const webmcp = registerUnblenderWebMcp({
   onSceneUpdated: updateCutsUi,
   setStatus,
 });
+
+async function resolveDistro(): Promise<{ bootUrl: string; totalBytes: number; etag: string }> {
+  if (cachedDistro) return cachedDistro;
+  const head = await fetch(DISTRO_BASE, { method: "HEAD" });
+  if (!head.ok) {
+    throw new Error(head.headers.get("x-unoci-error") || `unoci HTTP ${head.status}`);
+  }
+  const totalBytes = Number(head.headers.get("content-length") || "0");
+  const etag = head.headers.get("etag") || "";
+  const digest = head.headers.get("x-unoci-digest")?.trim().toLowerCase() || "";
+  const bootUrl = /^sha256:[a-f0-9]{64}$/.test(digest)
+    ? DISTRO_BASE.replace(/:[^/]+$/, `@${digest}`)
+    : DISTRO_BASE;
+  cachedDistro = { bootUrl, totalBytes, etag };
+  return cachedDistro;
+}
 
 async function fetchSnapshotRaw(): Promise<{
   raw: Uint8Array;
@@ -190,6 +304,48 @@ async function fetchSnapshotRaw(): Promise<{
   };
 }
 
+async function bootColdFallback(bootUrl: string, preferredMiB: number, tTotal0: number): Promise<void> {
+  activeBootMode = "cold-fallback";
+  cachedSnapRaw = null;
+  overlayText.textContent = "Starting Blender (low-memory mode)…";
+  setProgress("indeterminate");
+
+  const startMiB = Math.max(512, Math.min(preferredMiB, 1024));
+  let reportedMiB = startMiB;
+  vm = await createKernel({
+    distro: { kind: "http", url: bootUrl },
+    memoryMiB: startMiB,
+    memoryFallbackMiB: [1024, 768, 512, 384].filter((m) => m < startMiB),
+    cpus: 1,
+    zram: true,
+    worker: true,
+    onProgress: (p: any) => {
+      if (p?.stage === "memory" && typeof p.mib === "number") reportedMiB = p.mib;
+    },
+  });
+  activeMemMiB = reportedMiB;
+  const ver = await startDaemon((sec) => {
+    if (sec > 0 && sec % 3 === 0) {
+      overlayText.textContent = `Starting Blender (${reportedMiB} MiB + zram)… ${sec}s`;
+    }
+  });
+  const totalMs = Math.round(performance.now() - tTotal0);
+  overlay.classList.add("hidden");
+  setStatus("ready", `Blender ${ver} · ${reportedMiB} MiB · ${(totalMs / 1000).toFixed(1)}s`);
+  setControls(true);
+
+  const metrics = {
+    mode: "cold-fallback",
+    distro: bootUrl,
+    memoryMiB: reportedMiB,
+    zram: true,
+    totalColdStartMs: totalMs,
+    blender: ver,
+  };
+  (window as any).__BOOT_METRICS = metrics;
+  console.log("[unblender] READY (fallback):", metrics);
+}
+
 async function boot() {
   const tTotal0 = performance.now();
   setControls(false);
@@ -200,56 +356,93 @@ async function boot() {
   overlayText.textContent = "Loading…";
   setProgress("indeterminate");
 
+  if (vm) {
+    try {
+      await vm.stop();
+    } catch {}
+    vm = null;
+  }
+
   try {
-    const { raw, wireBytes, encoding, fetchMs } = await fetchSnapshotRaw();
+    const autoMem = autoMemoryMiB();
+    const canTrySnap = autoMem.mib >= SNAP_MEM_MIB;
+
+    if (!canTrySnap) {
+      console.log("[unblender] Low-memory device detected, using cold fallback:", autoMem);
+      const distro = await resolveDistro();
+      await bootColdFallback(distro.bootUrl, autoMem.mib, tTotal0);
+      return;
+    }
+
+    const [distro, snapData] = await Promise.all([resolveDistro(), fetchSnapshotRaw()]);
     overlayText.textContent = "Restoring…";
     setProgress("indeterminate");
 
-    const tDec0 = performance.now();
-    const snap = decodeSnapshot(raw);
-    const decodeMs = Math.round(performance.now() - tDec0);
+    try {
+      const tDec0 = performance.now();
+      const snapRaw = snapData.raw;
+      const snap = decodeSnapshot(snapRaw);
+      cachedSnapRaw = null; // Free encoded snapshot buffer immediately (~300-350 MiB)
+      const decodeMs = Math.round(performance.now() - tDec0);
 
-    const tRes0 = performance.now();
-    vm = await createKernel({
-      distro: { kind: "http", url: DISTRO_URL, sha256: EROFS_SHA256 },
-      memoryMiB: MEM_MIB,
-      cpus: 1,
-      worker: true,
-      restore: snap,
-    });
-    const restoreMs = Math.round(performance.now() - tRes0);
-    const totalMs = Math.round(performance.now() - tTotal0);
+      // Verify EROFS ETag matches the snapshot; otherwise fall back cleanly to cold boot
+      const savedStamp = snap.disks?.[0]?.stamp || "";
+      const savedEtag = savedStamp.match(/"[^"]+"$/)?.[0] || "";
+      if (savedEtag && distro.etag && savedEtag !== distro.etag) {
+        throw new Error(`Snapshot ETag mismatch (${savedEtag} vs ${distro.etag})`);
+      }
 
-    overlay.classList.add("hidden");
-    setStatus("ready", `Blender 4.3 · ${(totalMs / 1000).toFixed(2)}s`);
-    setControls(true);
-
-    const metrics: Record<string, unknown> = {
-      encoding,
-      snapWireMB: Number((wireBytes / 1048576).toFixed(1)),
-      snapRawMB: Number((raw.byteLength / 1048576).toFixed(1)),
-      fetchDecompressMs: fetchMs,
-      decodeMs,
-      restoreMs,
-      totalColdStartMs: totalMs,
-    };
-    (window as any).__BOOT_METRICS = metrics;
-    console.log("[unblender] READY:", metrics);
-
-    // Warm the first vsock/socat exec lazily in background without blocking UI ready state
-    const tPing0 = performance.now();
-    void rpc({ op: "ping" })
-      .then((ping) => {
-        metrics.bgPingMs = Math.round(performance.now() - tPing0);
-        metrics.blender = ping.blender;
-        console.log("[unblender] BG_PING:", { bgPingMs: metrics.bgPingMs, blender: ping.blender });
-      })
-      .catch((err) => {
-        console.warn("[unblender] bg ping failed:", err);
+      const tRes0 = performance.now();
+      vm = await createKernel({
+        distro: { kind: "http", url: distro.bootUrl },
+        memoryMiB: SNAP_MEM_MIB,
+        cpus: 1,
+        worker: true,
+        restore: snap,
       });
+      const restoreMs = Math.round(performance.now() - tRes0);
+      const totalMs = Math.round(performance.now() - tTotal0);
+      activeMemMiB = SNAP_MEM_MIB;
+      activeBootMode = "snapshot";
+
+      overlay.classList.add("hidden");
+      setStatus("ready", `Blender 4.3 · ${(totalMs / 1000).toFixed(2)}s`);
+      setControls(true);
+
+      const metrics: Record<string, unknown> = {
+        mode: activeBootMode,
+        distro: distro.bootUrl,
+        memoryMiB: SNAP_MEM_MIB,
+        zram: true,
+        encoding: snapData.encoding,
+        snapWireMB: Number((snapData.wireBytes / 1048576).toFixed(1)),
+        snapRawMB: Number((snapData.raw.byteLength / 1048576).toFixed(1)),
+        fetchDecompressMs: snapData.fetchMs,
+        decodeMs,
+        restoreMs,
+        totalColdStartMs: totalMs,
+      };
+      (window as any).__BOOT_METRICS = metrics;
+      console.log("[unblender] READY:", metrics);
+
+      // Warm the first vsock/socat exec lazily in background without blocking UI ready state
+      const tPing0 = performance.now();
+      void rpc({ op: "ping" })
+        .then((ping) => {
+          metrics.bgPingMs = Math.round(performance.now() - tPing0);
+          metrics.blender = ping.blender;
+          console.log("[unblender] BG_PING:", { bgPingMs: metrics.bgPingMs, blender: ping.blender });
+        })
+        .catch((err) => {
+          console.warn("[unblender] bg ping failed:", err);
+        });
+    } catch (snapErr: any) {
+      console.warn("[unblender] Snapshot restore failed, falling back to low-memory cold boot:", snapErr);
+      await bootColdFallback(distro.bootUrl, 1024, tTotal0);
+    }
   } catch (err: any) {
     console.error("[unblender] boot failed:", err);
-    setStatus("err", "Boot failed");
+    setStatus("err", "Boot failed", String(err?.stack || err));
     overlayText.textContent = "Failed to start Blender";
     errorLog.textContent = String(err?.stack || err);
     errorLog.hidden = false;
