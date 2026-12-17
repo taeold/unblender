@@ -35,6 +35,7 @@ let vm: KernelHandle | null = null;
 let cachedSnapRaw: Uint8Array | null = null;
 let cachedDistro: { bootUrl: string; totalBytes: number; etag: string; digest: string } | null = null;
 let hasScene = false;
+let hasAnimations = false;
 let activeMemMiB = SNAP_MEM_MIB;
 let activeBootMode: "snapshot" | "cold-fallback" = "snapshot";
 
@@ -65,6 +66,7 @@ function setControls(ready: boolean) {
 
 function updateCutsUi(meta: SceneMeta, sceneLoaded: boolean) {
   hasScene = sceneLoaded;
+  hasAnimations = Boolean(meta.has_animations);
   setControls(Boolean(vm));
   const cuts = meta.cuts || [];
   if (cuts.length > 0) {
@@ -76,7 +78,7 @@ function updateCutsUi(meta: SceneMeta, sceneLoaded: boolean) {
     btnPlay.hidden = false;
   } else {
     cutSelect.hidden = true;
-    btnPlay.hidden = true;
+    btnPlay.hidden = !hasAnimations;
   }
 }
 
@@ -90,8 +92,24 @@ cutSelect.addEventListener("change", () => {
   }
 });
 
-btnPlay.addEventListener("click", () => {
+btnPlay.addEventListener("click", async () => {
   const next = !viewport.isPlaying();
+  if (next && hasAnimations && !viewport.hasMixer()) {
+    try {
+      setStatus("busy", "Preparing animation (.glb)…");
+      const res = await rpc({ op: "export_glb" });
+      if (!res.ok || !(res.glb_bytes > 0)) {
+        setStatus("err", String(res.error || "Animation export failed").slice(0, 72));
+        return;
+      }
+      const glb = await readGuestFile("/work/out/scene.glb");
+      await viewport.loadGlb(glb, res.scene || {});
+      setStatus("ready", `Blender 4.3 · ${res.export_s ?? 0}s`);
+    } catch (err: any) {
+      setStatus("err", String(err?.message || err).slice(0, 72));
+      return;
+    }
+  }
   viewport.setPlaying(next);
   btnPlay.textContent = next ? "Pause" : "Play";
 });
@@ -196,8 +214,39 @@ async function triggerDownload(guestPath: string, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
-btnDlGlb.addEventListener("click", () => void triggerDownload("/work/out/scene.glb", "scene.glb"));
-btnDlBlend.addEventListener("click", () => void triggerDownload("/work/out/scene.blend", "scene.blend"));
+btnDlGlb.addEventListener("click", async () => {
+  if (!vm || !hasScene) return;
+  try {
+    setStatus("busy", "Exporting .glb…");
+    const res = await rpc({ op: "export_glb" });
+    if (!res.ok || !(res.glb_bytes > 0)) {
+      setStatus("err", String(res.error || "GLB export failed").slice(0, 72), String(res.error || ""));
+      return;
+    }
+    setStatus("busy", `Downloading .glb (${(res.glb_bytes / 1048576).toFixed(1)} MB)…`);
+    await triggerDownload("/work/out/scene.glb", "scene.glb");
+    setStatus("ready", `Exported .glb · ${res.export_s ?? 0}s`);
+  } catch (err: any) {
+    setStatus("err", String(err?.message || err).slice(0, 72), String(err?.stack || err));
+  }
+});
+
+btnDlBlend.addEventListener("click", async () => {
+  if (!vm || !hasScene) return;
+  try {
+    setStatus("busy", "Saving .blend…");
+    const res = await rpc({ op: "save_blend" });
+    if (!res.ok) {
+      setStatus("err", String(res.error || "Save failed").slice(0, 72), String(res.error || ""));
+      return;
+    }
+    setStatus("busy", `Downloading .blend (${((res.blend_bytes || 0) / 1048576).toFixed(1)} MB)…`);
+    await triggerDownload("/work/out/scene.blend", "scene.blend");
+    setStatus("ready", `Saved .blend · ${res.save_s ?? 0}s`);
+  } catch (err: any) {
+    setStatus("err", String(err?.message || err).slice(0, 72), String(err?.stack || err));
+  }
+});
 
 btnOpen.addEventListener("click", () => fileInput.click());
 fileInput.addEventListener("change", async () => {
@@ -210,31 +259,52 @@ fileInput.addEventListener("change", async () => {
     setStatus("err", "Unzip first and open a .blend or .glb file");
     return;
   }
+  const tAll0 = performance.now();
+  const sizeMB = (f.size / 1048576).toFixed(1);
   try {
-    setStatus("busy", `Opening ${safe} (${(f.size / 1048576).toFixed(1)} MB)…`);
+    setStatus("busy", `Reading ${safe} (${sizeMB} MB)…`);
     const bytes = new Uint8Array(await f.arrayBuffer());
+    setStatus("busy", `Uploading ${safe} (${sizeMB} MB)…`);
     // Clear previous uploads so old .blend files don't accumulate in guest RAM/tmpfs
     await vm.exec("sh", ["-c", "rm -rf /work/uploads/* && mkdir -p /work/uploads"], { user: "root" });
     const guestPath = `/work/uploads/${safe}`;
     await writeGuestFile(guestPath, bytes);
     if (lower.endsWith(".blend")) {
-      const res = await rpc({ op: "open_blend", filepath: guestPath });
-      if (!res.ok) {
-        const msg = String(res.error || "Failed to open .blend").trim();
+      setStatus("busy", `Opening ${safe} in Blender…`);
+      const openRes = await rpc({ op: "open_blend", filepath: guestPath, export: false });
+      if (!openRes.ok) {
+        const msg = String(openRes.error || "Failed to open .blend").trim();
         console.error("[unblender] open_blend failed:\n" + msg);
         setStatus("err", msg.split("\n").pop()?.slice(0, 72) || "Open failed", msg);
         return;
       }
-      if (res.glb_bytes > 0) {
-        const glb = await readGuestFile("/work/out/scene.glb");
-        await viewport.loadGlb(glb, res.scene || {});
-        updateCutsUi(res.scene || {}, true);
-        const totalS = Number(((res.exec_s ?? 0) + (res.export_s ?? 0)).toFixed(2));
-        setStatus("ready", `Opened ${safe} · ${totalS}s`);
+      const meshHint = openRes.mesh_count ? `${openRes.mesh_count} meshes` : "meshes";
+      const vertHint = openRes.verts ? ` (${(openRes.verts / 1000).toFixed(0)}k verts)` : "";
+      setStatus("busy", `Extracting ${meshHint}${vertHint}…`);
+      const expRes = await rpc({ op: "export_ubm" });
+      if (!expRes.ok) {
+        const msg = String(expRes.error || "Mesh preview failed").trim();
+        console.error("[unblender] export_ubm failed:\n" + msg);
+        setStatus("err", msg.split("\n").pop()?.slice(0, 72) || "Preview failed", msg);
+        return;
+      }
+      if (expRes.ubm_bytes > 0) {
+        setStatus("busy", `Transferring preview (${(expRes.ubm_bytes / 1048576).toFixed(1)} MB)…`);
+        const ubm = await readGuestFile("/work/out/scene.ubm");
+        setStatus("busy", `Rendering ${expRes.mesh_count ?? 0} meshes…`);
+        await viewport.loadUbm(ubm, expRes.scene || {});
+        updateCutsUi(expRes.scene || {}, true);
+        const totalS = ((performance.now() - tAll0) / 1000).toFixed(2);
+        setStatus(
+          "ready",
+          `Opened ${safe} · ${totalS}s (${expRes.mesh_count ?? 0} meshes)`,
+          `open=${openRes.exec_s}s extract=${expRes.export_s}s size=${(expRes.ubm_bytes / 1048576).toFixed(2)} MB verts=${expRes.verts ?? 0} tris=${expRes.tris ?? 0}`
+        );
       } else {
         setStatus("err", "No exportable meshes in .blend");
       }
     } else if (lower.endsWith(".glb") || lower.endsWith(".gltf")) {
+      setStatus("busy", `Importing ${safe}…`);
       await webmcp.run_bpy({ code: `ub.reset()\nbpy.ops.import_scene.gltf(filepath="${guestPath}")` });
     } else {
       setStatus("err", `Unsupported file: ${safe} (use .blend or .glb)`);

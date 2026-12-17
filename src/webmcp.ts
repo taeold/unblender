@@ -98,7 +98,11 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
             bridge.setStatus("err", short, msg);
             return res;
           }
-          if (res.glb_bytes > 0) {
+          if (res.ubm_bytes > 0) {
+            const ubm = await bridge.readGuestFile("/work/out/scene.ubm");
+            await bridge.viewport.loadUbm(ubm, res.scene || {});
+            bridge.onSceneUpdated(res.scene || {}, true);
+          } else if (res.glb_bytes > 0) {
             const glb = await bridge.readGuestFile("/work/out/scene.glb");
             await bridge.viewport.loadGlb(glb, res.scene || {});
             bridge.onSceneUpdated(res.scene || {}, true);
@@ -140,7 +144,11 @@ export function registerUnblenderWebMcp(bridge: UnblenderBridge) {
       inputSchema: { type: "object", properties: {} },
       execute: async () => {
         const res = await bridge.rpc({ op: "undo" });
-        if (res.ok && res.glb_bytes > 0) {
+        if (res.ok && res.ubm_bytes > 0) {
+          const ubm = await bridge.readGuestFile("/work/out/scene.ubm");
+          await bridge.viewport.loadUbm(ubm, res.scene || {});
+          bridge.onSceneUpdated(res.scene || {}, true);
+        } else if (res.ok && res.glb_bytes > 0) {
           const glb = await bridge.readGuestFile("/work/out/scene.glb");
           await bridge.viewport.loadGlb(glb, res.scene || {});
           bridge.onSceneUpdated(res.scene || {}, true);

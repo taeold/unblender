@@ -1,4 +1,4 @@
-import bpy, bmesh, math, os, sys, json, time, io, socket, contextlib, traceback
+import bpy, bmesh, math, os, sys, json, time, io, socket, struct, contextlib, traceback
 from mathutils import Vector, Euler, Matrix
 
 SOCK_PATH = "/tmp/unblender.sock"
@@ -27,14 +27,19 @@ def _all_descendants(obj):
         out.extend(_all_descendants(c))
     return out
 
-def _visible_meshes(objs):
-    # Filter out hidden / custom-bone-shape helper meshes (e.g. Mixamo glTF Icosphere)
+def _get_custom_shapes():
     custom_shapes = set()
     for o in bpy.data.objects:
         if o.type == 'ARMATURE' and o.pose:
             for pb in o.pose.bones:
                 if pb.custom_shape:
                     custom_shapes.add(pb.custom_shape)
+    return custom_shapes
+
+def _visible_meshes(objs, custom_shapes=None):
+    # Filter out hidden / custom-bone-shape helper meshes (e.g. Mixamo glTF Icosphere)
+    if custom_shapes is None:
+        custom_shapes = _get_custom_shapes()
     out = []
     for o in objs:
         if o.type != 'MESH':
@@ -48,13 +53,14 @@ def _visible_meshes(objs):
         out.append(o)
     return out
 
-def _world_bbox(objs):
+def _world_bbox(objs, depsgraph=None, custom_shapes=None):
     mins = Vector((1e9, 1e9, 1e9))
     maxs = Vector((-1e9, -1e9, -1e9))
     found = False
-    bpy.context.view_layer.update()
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    for o in _visible_meshes(objs):
+    if depsgraph is None:
+        bpy.context.view_layer.update()
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+    for o in _visible_meshes(objs, custom_shapes):
         eo = o.evaluated_get(depsgraph)
         for corner in eo.bound_box:
             wc = eo.matrix_world @ Vector(corner)
@@ -259,17 +265,19 @@ ub.reset()
 
 def get_scene_summary():
     bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    custom_shapes = _get_custom_shapes()
     top_objs = [o for o in bpy.data.objects if o.parent is None]
     items = []
     total_meshes = 0
     for o in top_objs:
         desc = _all_descendants(o)
-        meshes = _visible_meshes(desc)
+        meshes = _visible_meshes(desc, custom_shapes)
         total_meshes += len(meshes)
         armatures = [d for d in desc if d.type == 'ARMATURE']
         entry = {"name": o.name, "type": o.type, "location": [round(v, 3) for v in o.location], "mesh_count": len(meshes)}
         if meshes:
-            mn, mx = _world_bbox(meshes)
+            mn, mx = _world_bbox(meshes, depsgraph, custom_shapes)
             entry["bounds_min"] = [round(v, 3) for v in mn]
             entry["bounds_max"] = [round(v, 3) for v in mx]
             entry["size"] = [round(mx[k] - mn[k], 3) for k in range(3)]
@@ -280,22 +288,298 @@ def get_scene_summary():
     return {
         "top_objects": items,
         "total_meshes": total_meshes,
+        "has_animations": len(bpy.data.actions) > 0,
         "cuts": STATE["cuts"],
         "hdri": STATE["hdri"],
         "frame_range": [bpy.context.scene.frame_start, bpy.context.scene.frame_end],
         "fps": bpy.context.scene.render.fps,
     }
 
-def export_glb(skip_blend_save=False):
+def _extract_image_bytes(img):
+    if img is None:
+        return None, None
+    try:
+        if img.packed_file and img.packed_file.data:
+            raw = bytes(img.packed_file.data)
+            mime = "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg" if raw[:2] == b"\xff\xd8" else "image/webp" if raw[:4] == b"RIFF" else "application/octet-stream"
+            return raw, mime
+        fp = bpy.path.abspath(img.filepath_raw or img.filepath)
+        if fp and os.path.isfile(fp):
+            with open(fp, "rb") as f:
+                raw = f.read()
+            low = fp.lower()
+            mime = "image/png" if low.endswith(".png") else "image/webp" if low.endswith(".webp") else "image/jpeg"
+            return raw, mime
+    except Exception:
+        pass
+    return None, None
+
+def _find_base_color_image(mat):
+    if not mat or not mat.use_nodes or not mat.node_tree:
+        return None
+    for n in mat.node_tree.nodes:
+        if n.type == 'BSDF_PRINCIPLED':
+            inp = n.inputs.get("Base Color")
+            if inp and inp.is_linked:
+                src = inp.links[0].from_node
+                if src.type == 'TEX_IMAGE' and src.image:
+                    return src.image
+                if src.type in ('MIX', 'MIX_RGB'):
+                    for si in src.inputs:
+                        if si.is_linked and si.links[0].from_node.type == 'TEX_IMAGE' and si.links[0].from_node.image:
+                            return si.links[0].from_node.image
+    return None
+
+def export_ubm(out_path="/work/out/scene.ubm"):
+    """Fast binary mesh preview (UBM1) using C-backed NumPy foreach_get (~40x faster than io_scene_gltf2)."""
+    t0 = time.time()
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    if os.path.exists(out_path):
+        os.remove(out_path)
+
+    bpy.context.view_layer.update()
+    deps = bpy.context.evaluated_depsgraph_get()
+    custom_shapes = _get_custom_shapes()
+    geom_types = ('MESH', 'CURVE', 'FONT', 'SURFACE', 'META')
+
+    objs = [
+        o for o in bpy.context.scene.objects
+        if o.type in geom_types and o not in custom_shapes and o.visible_get()
+        and not (o.name.startswith("Icosphere") and o.parent is None)
+    ]
+    if not objs:
+        # Fallback for asset-library .blend files where collections are hidden from active scene
+        objs = [
+            o for o in bpy.data.objects
+            if o.type in geom_types and o not in custom_shapes and not o.hide_viewport
+            and not (o.name.startswith("Icosphere") and o.parent is None)
+        ]
+
+    materials = []
+    mat_map = {}
+    textures = []
+    tex_map = {}
+    chunks = []
+    offset = 0
+
+    def pad4(n):
+        return (4 - (n % 4)) % 4
+
+    def push_bytes(b):
+        nonlocal offset
+        off = offset
+        chunks.append(b)
+        offset += len(b)
+        p = pad4(len(b))
+        if p:
+            chunks.append(b"\x00" * p)
+            offset += p
+        return off
+
+    def intern_tex(img):
+        if img is None:
+            return -1
+        key = img.name
+        if key in tex_map:
+            return tex_map[key]
+        raw, mime = _extract_image_bytes(img)
+        if not raw or mime == "application/octet-stream":
+            tex_map[key] = -1
+            return -1
+        idx = len(textures)
+        off = push_bytes(raw)
+        textures.append({"mime": mime, "off": off, "len": len(raw)})
+        tex_map[key] = idx
+        return idx
+
+    def intern_mat(mat):
+        key = mat.name if mat else "__default__"
+        if key in mat_map:
+            return mat_map[key]
+        color = [0.72, 0.75, 0.80]
+        alpha = 1.0
+        rough = 0.50
+        metal = 0.0
+        emissive = [0.0, 0.0, 0.0]
+        em_str = 0.0
+        tex_idx = -1
+        if mat:
+            dc = getattr(mat, "diffuse_color", None)
+            if dc and len(dc) >= 3:
+                color = [float(dc[0]), float(dc[1]), float(dc[2])]
+                alpha = float(dc[3]) if len(dc) >= 4 else 1.0
+            if mat.use_nodes and mat.node_tree:
+                for n in mat.node_tree.nodes:
+                    if n.type == 'BSDF_PRINCIPLED':
+                        bc = n.inputs.get("Base Color")
+                        if bc:
+                            color = [float(bc.default_value[0]), float(bc.default_value[1]), float(bc.default_value[2])]
+                        al = n.inputs.get("Alpha")
+                        if al and not al.is_linked:
+                            alpha = float(al.default_value)
+                        rg = n.inputs.get("Roughness")
+                        if rg and not rg.is_linked:
+                            rough = float(rg.default_value)
+                        mt = n.inputs.get("Metallic")
+                        if mt and not mt.is_linked:
+                            metal = float(mt.default_value)
+                        em = n.inputs.get("Emission Color") or n.inputs.get("Emission")
+                        if em:
+                            emissive = [float(em.default_value[0]), float(em.default_value[1]), float(em.default_value[2])]
+                        es = n.inputs.get("Emission Strength")
+                        if es and not es.is_linked:
+                            em_str = float(es.default_value)
+                        break
+            tex_idx = intern_tex(_find_base_color_image(mat))
+            if tex_idx >= 0:
+                color = [1.0, 1.0, 1.0]
+        idx = len(materials)
+        materials.append({
+            "c": [round(x, 4) for x in color],
+            "a": round(alpha, 3),
+            "r": round(rough, 3),
+            "m": round(metal, 3),
+            "e": [round(x, 4) for x in emissive],
+            "es": round(em_str, 3),
+            "t": tex_idx,
+        })
+        mat_map[key] = idx
+        return idx
+
+    meta_meshes = []
+    total_v = 0
+    total_t = 0
+    for o in objs:
+        eo = o.evaluated_get(deps)
+        try:
+            me = eo.to_mesh(preserve_all_data_layers=False, depsgraph=deps)
+        except Exception:
+            continue
+        if not me:
+            continue
+        try:
+            nv = len(me.vertices)
+            if nv == 0:
+                continue
+            me.calc_loop_triangles()
+            nt = len(me.loop_triangles)
+            if nt == 0:
+                continue
+
+            slot_mats = [intern_mat(m) for m in me.materials] if len(me.materials) > 0 else [intern_mat(None)]
+            has_tex = any(materials[mi]["t"] >= 0 for mi in slot_mats)
+            uv_layer = me.uv_layers.active if (has_tex and len(me.uv_layers) > 0) else None
+
+            pos = np.empty(nv * 3, dtype=np.float32)
+            me.vertices.foreach_get("co", pos)
+
+            # Determine flat vs smooth shading
+            npoly = len(me.polygons)
+            flat = False
+            if npoly > 0:
+                sm = np.empty(npoly, dtype=bool)
+                me.polygons.foreach_get("use_smooth", sm)
+                flat = not bool(sm.any())
+
+            # Multi-material grouping (sort triangles by material_index when > 1 slot used)
+            groups = None
+            order = None
+            if len(slot_mats) > 1:
+                midx = np.empty(nt, dtype=np.int32)
+                me.loop_triangles.foreach_get("material_index", midx)
+                np.clip(midx, 0, len(slot_mats) - 1, out=midx)
+                if midx.min() != midx.max():
+                    order = np.argsort(midx, kind="stable")
+                    midx_s = midx[order]
+                    changes = np.flatnonzero(midx_s[1:] != midx_s[:-1]) + 1
+                    starts = np.concatenate(([0], changes))
+                    ends = np.concatenate((changes, [nt]))
+                    groups = [[int(s * 3), int((e - s) * 3), int(midx_s[s])] for s, e in zip(starts, ends)]
+                else:
+                    slot_mats = [slot_mats[int(midx[0])]]
+
+            if uv_layer is not None:
+                # Non-indexed corner expansion only for textured meshes so UV seams stay crisp
+                loops = np.empty(nt * 3, dtype=np.uint32)
+                me.loop_triangles.foreach_get("loops", loops)
+                verts = np.empty(nt * 3, dtype=np.uint32)
+                me.loop_triangles.foreach_get("vertices", verts)
+                if order is not None:
+                    loops = loops.reshape(nt, 3)[order].ravel()
+                    verts = verts.reshape(nt, 3)[order].ravel()
+                uv_all = np.empty(len(uv_layer.data) * 2, dtype=np.float32)
+                uv_layer.data.foreach_get("uv", uv_all)
+                pos_exp = np.ascontiguousarray(pos.reshape(nv, 3)[verts], dtype=np.float32)
+                uv_exp = np.ascontiguousarray(uv_all.reshape(-1, 2)[loops], dtype=np.float32)
+                pos_off = push_bytes(pos_exp.tobytes())
+                uv_off = push_bytes(uv_exp.tobytes())
+                entry = {
+                    "n": o.name,
+                    "nv": nt * 3,
+                    "nt": nt,
+                    "idx": False,
+                    "flat": flat,
+                    "po": pos_off,
+                    "uo": uv_off,
+                    "ms": slot_mats,
+                    "mw": [round(float(x), 6) for row in eo.matrix_world for x in row],
+                }
+            else:
+                verts = np.empty(nt * 3, dtype=np.uint32)
+                me.loop_triangles.foreach_get("vertices", verts)
+                if order is not None:
+                    verts = np.ascontiguousarray(verts.reshape(nt, 3)[order].ravel(), dtype=np.uint32)
+                pos_off = push_bytes(pos.tobytes())
+                idx_off = push_bytes(verts.tobytes())
+                entry = {
+                    "n": o.name,
+                    "nv": nv,
+                    "nt": nt,
+                    "idx": True,
+                    "flat": flat,
+                    "po": pos_off,
+                    "io": idx_off,
+                    "ms": slot_mats,
+                    "mw": [round(float(x), 6) for row in eo.matrix_world for x in row],
+                }
+            if groups is not None:
+                entry["g"] = groups
+            meta_meshes.append(entry)
+            total_v += nv
+            total_t += nt
+        finally:
+            eo.to_mesh_clear()
+
+    hdr = json.dumps({"meshes": meta_meshes, "materials": materials, "textures": textures}, separators=(",", ":")).encode("utf-8")
+    hp = pad4(len(hdr))
+    with open(out_path, "wb") as f:
+        f.write(b"UBM1")
+        f.write(struct.pack("<I", len(hdr) + hp))
+        f.write(hdr)
+        if hp:
+            f.write(b"\x00" * hp)
+        for c in chunks:
+            f.write(c)
+    sz = os.path.getsize(out_path)
+    return round(time.time() - t0, 3), sz, len(meta_meshes), total_v, total_t
+
+def save_blend(out_path="/work/out/scene.blend", compress=True):
+    t0 = time.time()
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    if os.path.islink(out_path):
+        os.remove(out_path)
+    bpy.ops.wm.save_as_mainfile(filepath=out_path, compress=compress)
+    sz = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+    return round(time.time() - t0, 2), sz
+
+def export_glb(skip_blend_save=True):
     t0 = time.time()
     os.makedirs("/work/out", exist_ok=True)
     glb_path = "/work/out/scene.glb"
     if os.path.exists(glb_path):
         os.remove(glb_path)
     if not skip_blend_save:
-        if os.path.islink("/work/out/scene.blend"):
-            os.remove("/work/out/scene.blend")
-        bpy.ops.wm.save_as_mainfile(filepath="/work/out/scene.blend", compress=True)
+        save_blend("/work/out/scene.blend", compress=True)
     bpy.ops.export_scene.gltf(
         filepath=glb_path,
         export_format='GLB',
@@ -319,20 +603,53 @@ def _prune_undo(keep_last=2):
     except Exception:
         pass
 
+def _maybe_save_undo():
+    # Skip slow undo checkpoints on very heavy scenes (>120k verts) and save uncompressed for speed
+    tv = sum(len(m.vertices) for m in bpy.data.meshes)
+    if tv > 120000:
+        return
+    ckpt = f"/tmp/ub_undo/step_{STATE['undo_idx']}.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=ckpt, compress=False)
+    STATE["undo_idx"] += 1
+    _prune_undo(keep_last=2)
+
 def handle(req):
     op = req.get("op")
     if op == "ping":
         return {"ok": True, "blender": bpy.app.version_string}
     if op == "inspect":
         return {"ok": True, "scene": get_scene_summary()}
+    if op == "export_ubm":
+        try:
+            exp_s, sz, nm, tv, tt = export_ubm()
+            return {"ok": True, "export_s": exp_s, "ubm_bytes": sz, "mesh_count": nm, "verts": tv, "tris": tt, "scene": get_scene_summary()}
+        except Exception:
+            return {"ok": False, "error": traceback.format_exc()[-3000:]}
+    if op == "export_glb":
+        try:
+            exp_s, sz = export_glb(skip_blend_save=True)
+            return {"ok": True, "export_s": exp_s, "glb_bytes": sz, "scene": get_scene_summary()}
+        except Exception:
+            return {"ok": False, "error": traceback.format_exc()[-3000:]}
+    if op == "save_blend":
+        try:
+            if os.path.islink("/work/out/scene.blend") and not STATE.get("dirty_blend", False):
+                sz = os.path.getsize("/work/out/scene.blend")
+                return {"ok": True, "save_s": 0.0, "blend_bytes": sz}
+            save_s, sz = save_blend("/work/out/scene.blend", compress=True)
+            STATE["dirty_blend"] = False
+            return {"ok": True, "save_s": save_s, "blend_bytes": sz}
+        except Exception:
+            return {"ok": False, "error": traceback.format_exc()[-3000:]}
     if op == "undo":
         if STATE["undo_idx"] > 0:
             STATE["undo_idx"] -= 1
             p = f"/tmp/ub_undo/step_{STATE['undo_idx']}.blend"
             if os.path.exists(p):
                 bpy.ops.wm.open_mainfile(filepath=p)
-                exp_s, sz = export_glb()
-                return {"ok": True, "export_s": exp_s, "glb_bytes": sz, "scene": get_scene_summary()}
+                STATE["dirty_blend"] = True
+                exp_s, sz, nm, tv, tt = export_ubm()
+                return {"ok": True, "export_s": exp_s, "ubm_bytes": sz, "mesh_count": nm, "scene": get_scene_summary()}
         return {"ok": False, "error": "Nothing to undo"}
     if op == "open_blend":
         fp = req.get("filepath", "")
@@ -342,6 +659,7 @@ def handle(req):
         try:
             STATE["cuts"] = []
             STATE["hdri"] = None
+            STATE["dirty_blend"] = False
             bpy.ops.wm.open_mainfile(filepath=fp)
             # Symlink /work/out/scene.blend -> uploaded file to avoid duplicating large .blend in tmpfs
             os.makedirs("/work/out", exist_ok=True)
@@ -349,13 +667,25 @@ def handle(req):
             if os.path.lexists(out_blend):
                 os.remove(out_blend)
             os.symlink(fp, out_blend)
-            exec_s = round(time.time() - t0, 2)
-            exp_s, sz = export_glb(skip_blend_save=True)
+            exec_s = round(time.time() - t0, 3)
+            if req.get("export", True) is False:
+                return {
+                    "ok": True,
+                    "exec_s": exec_s,
+                    "export_s": 0.0,
+                    "ubm_bytes": 0,
+                    "mesh_count": sum(1 for o in bpy.data.objects if o.type in ('MESH', 'CURVE', 'FONT', 'SURFACE', 'META')),
+                    "verts": sum(len(m.vertices) for m in bpy.data.meshes),
+                }
+            exp_s, sz, nm, tv, tt = export_ubm()
             return {
                 "ok": True,
                 "exec_s": exec_s,
                 "export_s": exp_s,
-                "glb_bytes": sz,
+                "ubm_bytes": sz,
+                "mesh_count": nm,
+                "verts": tv,
+                "tris": tt,
                 "stdout": "",
                 "error": "",
                 "scene": get_scene_summary(),
@@ -363,10 +693,8 @@ def handle(req):
         except Exception:
             return {"ok": False, "error": traceback.format_exc()[-3000:], "scene": get_scene_summary()}
     if op == "run_bpy":
-        ckpt = f"/tmp/ub_undo/step_{STATE['undo_idx']}.blend"
-        bpy.ops.wm.save_as_mainfile(filepath=ckpt, compress=True)
-        STATE["undo_idx"] += 1
-        _prune_undo(keep_last=2)
+        if req.get("undo", True):
+            _maybe_save_undo()
 
         code = req.get("code", "")
         buf = io.StringIO()
@@ -377,14 +705,22 @@ def handle(req):
         try:
             with contextlib.redirect_stdout(buf):
                 exec(compile(code, "<run_bpy>", "exec"), ns)
+            STATE["dirty_blend"] = True
         except Exception:
             ok = False
             err = traceback.format_exc()
-        exec_s = round(time.time() - t0, 2)
-        exp_s, sz = (0.0, 0)
+        exec_s = round(time.time() - t0, 3)
+        exp_s = 0.0
+        ubm_bytes = 0
+        glb_bytes = 0
+        nm = 0
         if ok and req.get("export", True):
+            fmt = req.get("format", "ubm")
             try:
-                exp_s, sz = export_glb()
+                if fmt == "glb":
+                    exp_s, glb_bytes = export_glb(skip_blend_save=True)
+                else:
+                    exp_s, ubm_bytes, nm, _, _ = export_ubm()
             except Exception:
                 ok = False
                 err = (err + "\n" if err else "") + traceback.format_exc()
@@ -392,7 +728,9 @@ def handle(req):
             "ok": ok,
             "exec_s": exec_s,
             "export_s": exp_s,
-            "glb_bytes": sz,
+            "ubm_bytes": ubm_bytes,
+            "glb_bytes": glb_bytes,
+            "mesh_count": nm,
             "stdout": buf.getvalue()[-4000:],
             "error": err[-3000:],
             "scene": get_scene_summary(),

@@ -20,6 +20,7 @@ export interface SceneMeta {
   hdri?: { id: string; exposure?: number; bg_blur?: number } | null;
   frame_range?: [number, number];
   fps?: number;
+  has_animations?: boolean;
 }
 
 export class UnblenderViewport {
@@ -120,7 +121,7 @@ export class UnblenderViewport {
       } else {
         this.controls.update();
       }
-      this.renderer.render(this.scene, this.camera);
+      if (!document.hidden) this.renderer.render(this.scene, this.camera);
     };
     requestAnimationFrame(tick);
   }
@@ -158,15 +159,188 @@ export class UnblenderViewport {
     });
   }
 
+  private disposeRoot(): void {
+    if (!this.rootGroup) return;
+    const mats = new Set<THREE.Material>();
+    const texs = new Set<THREE.Texture>();
+    this.rootGroup.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (m.isMesh) {
+        m.geometry?.dispose();
+        const arr = Array.isArray(m.material) ? m.material : [m.material];
+        for (const mat of arr) if (mat) mats.add(mat);
+      }
+    });
+    for (const mat of mats) {
+      for (const v of Object.values(mat)) {
+        if (v && (v as THREE.Texture).isTexture && v !== this.defaultEnv) {
+          texs.add(v as THREE.Texture);
+        }
+      }
+      mat.dispose();
+    }
+    for (const t of texs) t.dispose();
+    this.scene.remove(this.rootGroup);
+    this.rootGroup = null;
+    this.mixer = null;
+  }
+
+  async loadUbm(bytes: Uint8Array, meta: SceneMeta = {}): Promise<void> {
+    this.meta = meta;
+    await this.applyHdri(meta.hdri ?? null);
+    this.disposeRoot();
+    this.starterCube.visible = false;
+
+    const ab = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer
+      ? bytes.buffer
+      : new Uint8Array(bytes).buffer;
+    const dv = new DataView(ab);
+    const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+    if (magic !== "UBM1") throw new Error(`Bad UBM magic: ${magic}`);
+    const hdrLen = dv.getUint32(4, true);
+    const hdrText = new TextDecoder().decode(new Uint8Array(ab, 8, hdrLen)).replace(/\0+$/, "");
+    const hdr = JSON.parse(hdrText) as {
+      meshes: Array<{
+        n: string;
+        nv: number;
+        nt: number;
+        idx: boolean;
+        flat: boolean;
+        po: number;
+        io?: number;
+        uo?: number;
+        ms: number[];
+        mw: number[];
+        g?: Array<[number, number, number]>;
+      }>;
+      materials: Array<{
+        c: [number, number, number];
+        a: number;
+        r: number;
+        m: number;
+        e: [number, number, number];
+        es: number;
+        t: number;
+      }>;
+      textures: Array<{ mime: string; off: number; len: number }>;
+    };
+    const dataBase = 8 + hdrLen;
+
+    // Decode unique raw textures once via browser-native createImageBitmap
+    const decodedTex: Array<THREE.Texture | null> = await Promise.all(
+      (hdr.textures || []).map(async (t) => {
+        try {
+          const blob = new Blob([new Uint8Array(ab, dataBase + t.off, t.len)], { type: t.mime });
+          const bmp = await createImageBitmap(blob, { imageOrientation: "flipY" });
+          const tex = new THREE.Texture(bmp as unknown as HTMLImageElement);
+          tex.colorSpace = THREE.SRGBColorSpace;
+          tex.wrapS = THREE.RepeatWrapping;
+          tex.wrapT = THREE.RepeatWrapping;
+          tex.flipY = false;
+          tex.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
+          tex.needsUpdate = true;
+          return tex;
+        } catch {
+          return null;
+        }
+      })
+    );
+
+    const makeMat = (md: (typeof hdr.materials)[number], doubleSide: boolean) => {
+      const mat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color().setRGB(md.c[0], md.c[1], md.c[2], THREE.LinearSRGBColorSpace),
+        roughness: md.r,
+        metalness: md.m,
+        transparent: md.a < 0.99,
+        opacity: md.a,
+        side: doubleSide ? THREE.DoubleSide : THREE.FrontSide,
+        map: md.t >= 0 ? decodedTex[md.t] : null,
+      });
+      if (md.es > 0) {
+        mat.emissive.setRGB(md.e[0], md.e[1], md.e[2], THREE.LinearSRGBColorSpace);
+        mat.emissiveIntensity = md.es;
+      }
+      return mat;
+    };
+
+    const matCache = new Map<string, THREE.MeshStandardMaterial>();
+    const getMat = (idx: number, doubleSide: boolean) => {
+      const k = `${idx}:${doubleSide ? 1 : 0}`;
+      let m = matCache.get(k);
+      if (!m) {
+        m = makeMat(hdr.materials[idx], doubleSide);
+        matCache.set(k, m);
+      }
+      return m;
+    };
+
+    // Single -90 deg X rotation converts Blender Z-up -> Three.js Y-up with zero vertex copies
+    const root = new THREE.Group();
+    root.rotation.x = -Math.PI / 2;
+    const tmpM = new THREE.Matrix4();
+
+    for (const dm of hdr.meshes) {
+      let geo = new THREE.BufferGeometry();
+      const pos = new Float32Array(ab, dataBase + dm.po, dm.nv * 3);
+      geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+      if (dm.uo !== undefined) {
+        const uv = new Float32Array(ab, dataBase + dm.uo, dm.nv * 2);
+        geo.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+      }
+      if (dm.idx && dm.io !== undefined) {
+        const idx = new Uint32Array(ab, dataBase + dm.io, dm.nt * 3);
+        geo.setIndex(new THREE.BufferAttribute(idx, 1));
+      }
+      if (dm.flat && geo.index) {
+        const nonIdx = geo.toNonIndexed();
+        geo.dispose();
+        geo = nonIdx;
+      }
+      if (dm.g && dm.g.length > 0) {
+        geo.clearGroups();
+        for (const [start, count, matSlot] of dm.g) geo.addGroup(start, count, matSlot);
+      }
+      geo.computeVertexNormals();
+
+      tmpM.set(
+        dm.mw[0], dm.mw[1], dm.mw[2], dm.mw[3],
+        dm.mw[4], dm.mw[5], dm.mw[6], dm.mw[7],
+        dm.mw[8], dm.mw[9], dm.mw[10], dm.mw[11],
+        dm.mw[12], dm.mw[13], dm.mw[14], dm.mw[15]
+      );
+      const doubleSide = tmpM.determinant() < 0;
+      const mat =
+        dm.ms.length > 1
+          ? dm.ms.map((mi) => getMat(mi, doubleSide))
+          : getMat(dm.ms[0], doubleSide);
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.name = dm.n;
+      mesh.matrixAutoUpdate = false;
+      mesh.matrix.copy(tmpM);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      root.add(mesh);
+    }
+
+    this.rootGroup = root;
+    this.scene.add(root);
+    root.updateMatrixWorld(true);
+
+    if (meta.cuts && meta.cuts.length > 0) {
+      this.setView({ cut: meta.cuts[0].name, frame: meta.cuts[0].start_frame });
+    } else {
+      this.setView({ view: "hero", frame: 1 });
+    }
+  }
+
+  hasMixer(): boolean {
+    return this.mixer !== null;
+  }
+
   async loadGlb(bytes: Uint8Array, meta: SceneMeta = {}): Promise<void> {
     this.meta = meta;
     await this.applyHdri(meta.hdri ?? null);
-
-    if (this.rootGroup) {
-      this.scene.remove(this.rootGroup);
-      this.rootGroup = null;
-      this.mixer = null;
-    }
+    this.disposeRoot();
     this.starterCube.visible = false;
 
     const ab = new Uint8Array(bytes).buffer;
@@ -223,11 +397,7 @@ export class UnblenderViewport {
   }
 
   resetToStarter(): void {
-    if (this.rootGroup) {
-      this.scene.remove(this.rootGroup);
-      this.rootGroup = null;
-      this.mixer = null;
-    }
+    this.disposeRoot();
     this.meta = {};
     this.playing = false;
     this.activeCut = null;
