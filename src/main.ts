@@ -281,7 +281,7 @@ fileInput.addEventListener("change", async () => {
       const meshHint = openRes.mesh_count ? `${openRes.mesh_count} meshes` : "meshes";
       const vertHint = openRes.verts ? ` (${(openRes.verts / 1000).toFixed(0)}k verts)` : "";
       setStatus("busy", `Extracting ${meshHint}${vertHint}…`);
-      const expRes = await rpc({ op: "export_ubm" });
+      const expRes = await rpc({ op: "export_ubm", include_objects: false });
       if (!expRes.ok) {
         const msg = String(expRes.error || "Mesh preview failed").trim();
         console.error("[unblender] export_ubm failed:\n" + msg);

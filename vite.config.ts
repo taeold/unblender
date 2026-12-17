@@ -45,8 +45,21 @@ function serveLargeAssetsPlugin(): Plugin {
         res.setHeader("Content-Encoding", encoding);
         res.setHeader("Vary", "Accept-Encoding");
       }
-      // Revalidate via ETag (or cache-busted ?v= query) so users never load a stale warm snapshot
-      res.setHeader("Cache-Control", req.url?.includes("?v=") ? "public, max-age=31536000, immutable" : "no-cache");
+      // Only send immutable when ?v= matches the snapshot's current EROFS digest (never cache a stale snapshot)
+      let isCurrentVersioned = false;
+      const q = (req.url || "").split("?")[1] || "";
+      const vmParam = new URLSearchParams(q).get("v");
+      if (vmParam && isEncodedSnap) {
+        try {
+          const metaPath = path.join(DATA_DIR, "snapshot-meta.json");
+          if (fs.existsSync(metaPath)) {
+            const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+            const expected = `${meta.memoryMiB}-${String(meta.digest || meta.etag || "").replace(/[^a-z0-9]/gi, "").slice(-12)}`;
+            isCurrentVersioned = vmParam === expected;
+          }
+        } catch {}
+      }
+      res.setHeader("Cache-Control", isCurrentVersioned ? "public, max-age=31536000, immutable" : "no-cache");
       res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
       res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
       res.setHeader("Cross-Origin-Resource-Policy", "same-origin");

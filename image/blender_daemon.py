@@ -263,7 +263,17 @@ class UnblenderHelpers:
 ub = UnblenderHelpers()
 ub.reset()
 
-def get_scene_summary():
+def get_scene_summary(include_objects=True):
+    base = {
+        "total_meshes": sum(1 for o in bpy.data.objects if o.type in ('MESH', 'CURVE', 'FONT', 'SURFACE', 'META') and not o.hide_viewport),
+        "has_animations": len(bpy.data.actions) > 0,
+        "cuts": STATE["cuts"],
+        "hdri": STATE["hdri"],
+        "frame_range": [bpy.context.scene.frame_start, bpy.context.scene.frame_end],
+        "fps": bpy.context.scene.render.fps,
+    }
+    if not include_objects:
+        return base
     bpy.context.view_layer.update()
     depsgraph = bpy.context.evaluated_depsgraph_get()
     custom_shapes = _get_custom_shapes()
@@ -285,15 +295,9 @@ def get_scene_summary():
             entry["armature"] = armatures[0].name
             entry["bone_count"] = len(armatures[0].pose.bones)
         items.append(entry)
-    return {
-        "top_objects": items,
-        "total_meshes": total_meshes,
-        "has_animations": len(bpy.data.actions) > 0,
-        "cuts": STATE["cuts"],
-        "hdri": STATE["hdri"],
-        "frame_range": [bpy.context.scene.frame_start, bpy.context.scene.frame_end],
-        "fps": bpy.context.scene.render.fps,
-    }
+    base["top_objects"] = items
+    base["total_meshes"] = total_meshes
+    return base
 
 def _extract_image_bytes(img):
     if img is None:
@@ -613,6 +617,28 @@ def _maybe_save_undo():
     STATE["undo_idx"] += 1
     _prune_undo(keep_last=2)
 
+@bpy.app.handlers.persistent
+def _on_load_post_simplify(_dummy):
+    """Non-destructively cap viewport Subsurf/Multires before open_mainfile triggers OpenSubdiv."""
+    try:
+        n_sub = sum(
+            1 for o in bpy.data.objects
+            for m in o.modifiers
+            if m.type in ('SUBSURF', 'MULTIRES') and m.show_viewport and getattr(m, "levels", 0) > 0
+        )
+        n_verts = sum(len(m.vertices) for m in bpy.data.meshes)
+        # Heavy asset bundles (e.g. Human Base Meshes: 347 Subsurf + 8 Multires) stall OpenSubdiv on 1 core
+        if n_sub >= 12 or (n_sub > 0 and n_verts > 40000):
+            for s in bpy.data.scenes:
+                s.render.use_simplify = True
+                s.render.simplify_subdivision = 0
+                s.render.simplify_subdivision_render = max(s.render.simplify_subdivision_render, 2)
+    except Exception:
+        pass
+
+if _on_load_post_simplify not in bpy.app.handlers.load_post:
+    bpy.app.handlers.load_post.append(_on_load_post_simplify)
+
 def handle(req):
     op = req.get("op")
     if op == "ping":
@@ -622,7 +648,7 @@ def handle(req):
     if op == "export_ubm":
         try:
             exp_s, sz, nm, tv, tt = export_ubm()
-            return {"ok": True, "export_s": exp_s, "ubm_bytes": sz, "mesh_count": nm, "verts": tv, "tris": tt, "scene": get_scene_summary()}
+            return {"ok": True, "export_s": exp_s, "ubm_bytes": sz, "mesh_count": nm, "verts": tv, "tris": tt, "scene": get_scene_summary(include_objects=req.get("include_objects", True))}
         except Exception:
             return {"ok": False, "error": traceback.format_exc()[-3000:]}
     if op == "export_glb":
@@ -660,7 +686,7 @@ def handle(req):
             STATE["cuts"] = []
             STATE["hdri"] = None
             STATE["dirty_blend"] = False
-            bpy.ops.wm.open_mainfile(filepath=fp)
+            bpy.ops.wm.open_mainfile(filepath=fp, load_ui=False, use_scripts=False)
             # Symlink /work/out/scene.blend -> uploaded file to avoid duplicating large .blend in tmpfs
             os.makedirs("/work/out", exist_ok=True)
             out_blend = "/work/out/scene.blend"
