@@ -198,41 +198,44 @@ function summarizeCode(code: string, exportFalse: boolean): Summary {
 function summarizeStart(tool: string, args: Record<string, unknown>): Summary {
   switch (tool) {
     case "inspect":
-      return { label: "Inspect scene" };
+      return { label: "inspect" };
     case "search_assets": {
       const q = String(args.query || "").trim();
       const t = String(args.type || "all");
-      const label =
-        t === "textures" ? "Search textures" : t === "hdris" ? "Search HDRIs" : t === "models" ? "Search models" : "Search assets";
-      return { label, detail: q ? `"${q}"` : undefined, title: q || undefined };
+      const prefix = t !== "all" ? `${t}: ` : "";
+      const detail = q ? `${prefix}"${q}"` : t !== "all" ? t : undefined;
+      return { label: "search_assets", detail, title: detail };
     }
     case "import_asset": {
       const id = String(args.id || "").trim();
-      return { label: "Import asset", detail: id || undefined, mono: true, title: id || undefined };
+      return { label: "import_asset", detail: id || undefined, mono: true, title: id || undefined };
     }
-    case "run_bpy":
-      return summarizeCode(String(args.code || ""), args.export === false);
+    case "run_bpy": {
+      const s = summarizeCode(String(args.code || ""), args.export === false);
+      const detail = s.detail || s.label;
+      return { ...s, label: "run_bpy", detail };
+    }
     case "snapshot_view": {
       const focus = typeof args.focus === "string" && args.focus.trim() ? args.focus.trim() : "";
       const frameOnly = args.return_image === false;
       if (!frameOnly && Array.isArray(args.views) && args.views.length > 0) {
         const views = args.views.map((v) => String(v)).slice(0, 6).join(", ");
         const detail = focus ? `${focus} · ${views}` : views;
-        return { label: "Capture views", detail, title: detail };
+        return { label: "snapshot_view", detail, title: detail };
       }
       const target = String(args.cut || args.view || "viewport");
       const detail = focus ? `${target} · ${focus}` : target;
-      return { label: frameOnly ? "Frame view" : "Snapshot view", detail, title: detail };
+      return { label: "snapshot_view", detail, title: detail };
     }
     case "read_image": {
       const p = String(args.path || "").trim();
       const base = p ? basename(p) : undefined;
-      return { label: "Read image", detail: base, mono: true, title: p || undefined };
+      return { label: "read_image", detail: base, mono: true, title: p || undefined };
     }
     case "undo":
-      return { label: "Undo" };
+      return { label: "undo" };
     default:
-      return { label: tool.replace(/_/g, " ") };
+      return { label: tool };
   }
 }
 
@@ -259,8 +262,9 @@ function refineOnEnd(prev: Summary, tool: string, args: Record<string, unknown>,
     }
     case "import_asset": {
       const kind = result?.type;
-      const label = kind === "hdri" ? "Import HDRI" : kind === "texture" ? "Import texture" : kind === "model" ? "Import model" : prev.label;
-      return { ...prev, label };
+      const id = String(args.id || "").trim();
+      if (kind && id) return { ...prev, detail: `${kind} · ${id}`, mono: true };
+      return prev;
     }
     case "run_bpy": {
       if (prev.genericDetail && typeof result?.verts === "number" && result.verts > 0) {
