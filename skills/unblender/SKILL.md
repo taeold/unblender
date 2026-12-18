@@ -12,7 +12,25 @@ description: >-
 
 ## 1. Connect
 
-Open `https://unblender.unoci.dev/` in a visible browser via Chrome DevTools MCP with experimental WebMCP enabled (if not already configured, run `npx -y -p chrome-devtools-mcp chrome-devtools start --categoryExperimentalWebmcp --headless=false`). No `--enable-features=WebMCP` Chrome flag is needed on `unblender.unoci.dev`. Every VM-backed tool waits automatically for boot to finish.
+Every VM-backed tool waits automatically for boot to finish. Two ways to connect:
+
+- **`agent-browser` CLI (easiest for shell-capable agents - WebMCP is on by default, no MCP config needed):**
+  ```bash
+  agent-browser --headed open https://unblender.unoci.dev/
+  agent-browser webmcp list run_bpy --json
+  agent-browser webmcp invoke run_bpy --params @scene.json --timeout 60000
+  ```
+  - Pass multiline `bpy` scripts via `--params @scene.json` instead of shell-escaping JSON.
+  - Use `--detach` + `agent-browser webmcp result <id>` for slow Cycles renders.
+  - In CLI mode, `snapshot_view` and `read_image` return base64 JSON to stdout. To avoid dumping base64 into context: either call `snapshot_view` with `{"cut": "Hero", "return_image": false}` (or `focus`/`view`) followed by `agent-browser screenshot view.png`, or pipe a contact sheet / Cycles `read_image` straight to a file:
+    ```bash
+    agent-browser webmcp invoke read_image '{"path":"/work/out/render.png"}' --json \
+      | python3 -c 'import sys,json,base64; d=json.load(sys.stdin); open("render.jpg","wb").write(base64.b64decode(d["data"]["output"]["content"][0]["data"]))'
+    ```
+  - If running via MCP instead of CLI (`agent-browser mcp --tools core,webmcp`), images render natively.
+
+- **`chrome-devtools-mcp`:**
+  Open `https://unblender.unoci.dev/` in a visible browser with experimental WebMCP enabled (`npx -y -p chrome-devtools-mcp chrome-devtools start --categoryExperimentalWebmcp --headless=false`). No `--enable-features=WebMCP` Chrome flag is needed on `unblender.unoci.dev`.
 
 ## 2. Work in stages (blockout -> light -> detail -> inspect)
 

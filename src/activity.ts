@@ -214,14 +214,15 @@ function summarizeStart(tool: string, args: Record<string, unknown>): Summary {
       return summarizeCode(String(args.code || ""), args.export === false);
     case "snapshot_view": {
       const focus = typeof args.focus === "string" && args.focus.trim() ? args.focus.trim() : "";
-      if (Array.isArray(args.views) && args.views.length > 0) {
+      const frameOnly = args.return_image === false;
+      if (!frameOnly && Array.isArray(args.views) && args.views.length > 0) {
         const views = args.views.map((v) => String(v)).slice(0, 6).join(", ");
         const detail = focus ? `${focus} · ${views}` : views;
         return { label: "Capture views", detail, title: detail };
       }
       const target = String(args.cut || args.view || "viewport");
       const detail = focus ? `${target} · ${focus}` : target;
-      return { label: "Snapshot view", detail, title: detail };
+      return { label: frameOnly ? "Frame view" : "Snapshot view", detail, title: detail };
     }
     case "read_image": {
       const p = String(args.path || "").trim();
@@ -472,6 +473,12 @@ export function createActivityPanel(els: {
     rec.timeEl.textContent = formatDuration(durationMs, false);
     rec.timeEl.removeAttribute("aria-hidden");
     applySummary(rec, refineOnEnd(rec.summary, tool, args, ok, result, error));
+    if (rec.slot.classList.contains("is-entering")) {
+      rec.slot.classList.add("is-instant");
+      rec.slot.classList.remove("is-entering", "is-animating");
+      void rec.slot.offsetHeight;
+      rec.slot.classList.remove("is-instant");
+    }
     if (ok) {
       rec.slot.classList.add("is-settled");
       window.setTimeout(() => rec.slot.classList.remove("is-settled"), 500);

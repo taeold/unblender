@@ -12,13 +12,23 @@ Exposes 7 tools on `document.modelContext` (`inspect`, `search_assets`, `import_
 
 Optional agent skill: [skills/unblender/SKILL.md](./skills/unblender/SKILL.md) (not required - the app works out of the box with just the prompt in the UI).
 
-**`chrome-devtools` CLI:**
+**[`agent-browser`](https://github.com/vercel-labs/agent-browser) CLI (recommended for coding agents, WebMCP enabled by default):**
+
+```bash
+npm install -g agent-browser
+agent-browser --headed open https://unblender.unoci.dev/
+agent-browser webmcp list
+agent-browser webmcp invoke run_bpy --params @scene.json --timeout 60000
+agent-browser screenshot view.png
+```
+
+Or as an MCP server: `agent-browser mcp --tools core,webmcp`.
+
+**`chrome-devtools` CLI / MCP server:**
 
 ```bash
 npx -y -p chrome-devtools-mcp chrome-devtools start --categoryExperimentalWebmcp --headless=false
 ```
-
-**`chrome-devtools-mcp` MCP server:**
 
 ```json
 {
@@ -33,6 +43,15 @@ npx -y -p chrome-devtools-mcp chrome-devtools start --categoryExperimentalWebmcp
     }
   }
 }
+```
+
+## Local dev
+
+```bash
+bun install
+bun run dev
+# Build and run the agent-browser WebMCP smoke test against local preview:
+bun run build && bun run test:smoke
 ```
 
 ## License

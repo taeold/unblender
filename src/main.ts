@@ -94,7 +94,7 @@ let agentActive = false;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const pageUrl = `${window.location.origin}${window.location.pathname}`;
-const promptString = `Open ${pageUrl} in a visible browser with Chrome DevTools MCP (experimental WebMCP enabled; if not installed, use npx -y -p chrome-devtools-mcp chrome-devtools) and use its WebMCP tools to build a cozy desk with a lamp and coffee mug.`;
+const promptString = `Open ${pageUrl} in a visible browser with WebMCP enabled (e.g. agent-browser --headed or chrome-devtools-mcp) and use its WebMCP tools to build a cozy desk with a lamp and coffee mug.`;
 agentPromptText.textContent = promptString;
 
 function showPopover(visible: boolean) {
